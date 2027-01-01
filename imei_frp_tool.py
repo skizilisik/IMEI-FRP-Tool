@@ -11,6 +11,8 @@ import os
 import json
 import queue
 import shutil
+import zipfile
+import tempfile
 import subprocess
 import threading
 import time
@@ -339,6 +341,7 @@ SUPPORTED_DEVICES = {
             '2311DRK48C', '23049PNDC0', '22101320G',
             '230736R92G', '2201117TG', '21061119AG',
             '22101320UP', '2304FPN6DC',
+            '2312DRA50G', '2312DRA50C', '2312DRA50I', '2312CRAD3C',
         ]
     },
     'Huawei': {
@@ -597,6 +600,19 @@ DEVICE_PROFILES = {
         'imei_method': 'qcn_edl',
         'notes': 'IMEI lives in modemst1/modemst2. Real repair needs EDL 9008 + QCN file.'
     },
+    'garnet': {
+        'name': 'Redmi Note 13 Pro 5G / POCO X6 5G',
+        'brand': 'Xiaomi',
+        'chipset': 'qualcomm',
+        'soc': 'SM7435 Snapdragon 7s Gen 2',
+        'partitions': ['modemst1', 'modemst2', 'fsg', 'fsc', 'persist'],
+        'imei_method': 'diag_nv_limited',
+        'capability': 'limited',
+        'notes': ('HyperOS secure/Board-ID gated NV. On a LOCKED bootloader do NOT erase '
+                  'EFS/modemst (System destroyed/bootloop). Scene IMEI method needs a '
+                  'board resistor (Board ID P0.1/P1) mod plus DFT/authorized NV or auth EDL. '
+                  'The safe free route is restoring your OWN QCN/modemst backup.')
+    },
     'samsung_qualcomm': {
         'name': 'Samsung (Qualcomm)',
         'brand': 'Samsung',
@@ -611,9 +627,13 @@ DEVICE_PROFILES = {
         'brand': 'Xiaomi',
         'chipset': 'mediatek',
         'soc': 'MTK',
-        'partitions': ['nvram', 'nvdata', 'protect1', 'protect2'],
+        # Real by-name set found in Xiaomi MTK NVRAM backup zips
+        'partitions': ['nvram', 'nvdata', 'nvcfg', 'protect1', 'protect2',
+                       'proinfo', 'seccfg'],
         'imei_method': 'nvram_meta',
-        'notes': 'IMEI is stored in NVRAM. Use SP Flash Tool for physical NVRAM write.'
+        'notes': 'IMEI lives in nvram/nvdata/protect partitions. Back up the whole NVRAM set; '
+                 'restore with root dd, SP Flash Tool or Maui Meta. The 1319-byte '
+                 'devPubKeyModulus .bin files are tool authorization artifacts, not IMEI storage.'
     },
     'generic_qualcomm': {
         'name': 'Generic Qualcomm',
@@ -629,9 +649,11 @@ DEVICE_PROFILES = {
         'brand': 'Generic',
         'chipset': 'mediatek',
         'soc': 'MTK',
-        'partitions': ['nvram', 'nvdata', 'protect1', 'protect2'],
+        'partitions': ['nvram', 'nvdata', 'nvcfg', 'protect1', 'protect2',
+                       'proinfo', 'seccfg'],
         'imei_method': 'nvram_meta',
-        'notes': 'IMEI is stored in NVRAM. Use SP Flash Tool for physical NVRAM write.'
+        'notes': 'IMEI lives in NVRAM/NVDATA. Back up nvram, nvdata, nvcfg, protect1/2, '
+                 'proinfo, seccfg before any write.'
     }
 }
 
@@ -2271,6 +2293,332 @@ class RepairManager:
                  'success' if success_count else 'error')
         return success_count > 0
 
+    # ---------- Critical IMEI/NV files backup & restore ----------
+
+    # Files/directories that commonly hold IMEI / radio calibration data.
+    # Only paths that actually exist on the device are archived.
+    CRITICAL_FILE_PATHS = {
+        'qualcomm': [
+            '/efs/imei',
+            '/efs/imei/imei1', '/efs/imei/imei2',
+            '/efs/nv_data.bin', '/efs/nv_data.bak',
+            '/efs/.nv_data.bak', '/efs/.nv_data.bak.md5',
+            '/efs/FactoryApp',
+            '/persist/rfs/msm_mpss',
+            '/persist/rfs/mdm/mpss',
+            '/persist/nv', '/persist/data',
+            '/persist/radio',
+            '/mnt/vendor/persist/rfs/msm_mpss',
+            '/mnt/vendor/persist/rfs/mdm/mpss',
+            '/mnt/vendor/persist/nv', '/mnt/vendor/persist/data',
+            '/mnt/vendor/persist/radio',
+        ],
+        'samsung': [
+            '/efs/imei', '/efs/nv_data.bin', '/efs/nv_data.bak',
+            '/efs/.nv_data.bak', '/efs/.nv_data.bak.md5',
+            '/efs/FactoryApp', '/efs/bluetooth', '/efs/wifi',
+        ],
+        'mediatek': [
+            '/mnt/vendor/nvdata', '/mnt/vendor/nvram', '/mnt/vendor/nvcfg',
+            '/mnt/vendor/protect_f', '/mnt/vendor/protect_s',
+            '/nvram', '/data/nvram',
+        ],
+    }
+
+    def critical_targets(self, profile):
+        chip = (profile or {}).get('chipset', 'qualcomm')
+        paths = list(self.CRITICAL_FILE_PATHS.get(chip, self.CRITICAL_FILE_PATHS['qualcomm']))
+        if (profile or {}).get('brand') == 'Samsung' and chip != 'samsung':
+            paths += self.CRITICAL_FILE_PATHS['samsung']
+        # de-duplicate, preserve order
+        seen, unique = set(), []
+        for p in paths:
+            if p not in seen:
+                seen.add(p)
+                unique.append(p)
+        parts = list((profile or {}).get('partitions',
+                      ['modemst1', 'modemst2', 'fsg', 'fsc', 'persist']))
+        return parts, unique
+
+    def _su_test_exists(self, path, device=None):
+        cmd = f'su -c "if [ -e {path} ]; then echo YES; else echo NO; fi"'
+        ok, out = self.adb.shell(cmd, device, timeout=15)
+        return bool(ok and 'YES' in (out or ''))
+
+    def backup_critical(self, profile, device=None):
+        """Back up every IMEI-bearing partition + existing EFS/NV files.
+
+        Produces a self-contained folder:
+          critical_<codename>_<stamp>/
+            ├─ partitions/<part>_<stamp>.img
+            ├─ imei_critical_files_<stamp>.tar.gz
+            └─ MANIFEST.txt
+        """
+        self.log("=" * 60, 'info')
+        self.log("CRITICAL IMEI DATA BACKUP", 'warning')
+        self.log("=" * 60, 'info')
+
+        if not device:
+            devs = self.adb.get_devices()
+            if not devs:
+                self.log("No ADB device for critical backup.", 'error')
+                return None
+            device = devs[0]
+
+        codename = (self.adb.get_prop('ro.product.device', device) or 'device').strip()
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        folder = self.backup_dir / f"critical_{codename}_{stamp}"
+        part_dir = folder / "partitions"
+        part_dir.mkdir(parents=True, exist_ok=True)
+
+        parts, file_paths = self.critical_targets(profile)
+        manifest = []
+        manifest.append(f"Critical IMEI/NV backup - {codename}")
+        manifest.append(f"Created: {datetime.now().isoformat(timespec='seconds')}")
+        manifest.append(f"Device serial: {device}")
+        try:
+            manifest.append(f"IMEI read: {self.adb.get_imei(device) or 'n/a'}")
+        except Exception:
+            manifest.append("IMEI read: n/a")
+        manifest.append(f"Partitions: {', '.join(parts)}")
+
+        # 1) Partition images via dd
+        ok_parts = []
+        for part in parts:
+            block = self._block_path(part, device)
+            remote = f"/data/local/tmp/crit_{part}_{stamp}.img"
+            local = part_dir / f"{part}_{stamp}.img"
+            dd = f'su -c "dd if={block} of={remote} bs=4096"'
+            self.log(f"-> dd {part}", 'cmd')
+            ok, _ = self.adb.shell(dd, device, timeout=300)
+            if not ok:
+                # try direct (TWRP root shell)
+                ok, _ = self.adb.shell(f'dd if={block} of={remote} bs=4096', device, timeout=300)
+            if ok:
+                self.adb.shell(f'su -c "chmod 666 {remote}"', device)
+                pull_ok, _ = self.adb.pull(remote, local, device, timeout=600)
+                if pull_ok and local.exists() and local.stat().st_size > 0:
+                    ok_parts.append(part)
+                    self.log(f"OK partition: {part} ({local.stat().st_size:,} bytes)", 'success')
+                self.adb.shell(f'su -c "rm -f {remote}"', device)
+            else:
+                self.log(f"Partition skipped/failed: {part}", 'warning')
+        manifest.append(f"Partition images saved: {', '.join(ok_parts) or 'none'}")
+
+        # 2) Existing critical files -> one tar.gz
+        existing = [p for p in file_paths if self._su_test_exists(p, device)]
+        self.log(f"Critical paths present on device: {len(existing)}/{len(file_paths)}", 'info')
+        archive_name = f"imei_critical_files_{stamp}.tar.gz"
+        archive_local = folder / archive_name
+        if existing:
+            rel = ' '.join(p.lstrip('/') for p in existing)
+            remote_tar = f"/data/local/tmp/{archive_name}"
+            tar_cmd = f'su -c "tar -czf {remote_tar} -C / {rel}"'
+            self.log(f"-> tar {len(existing)} path(s)", 'cmd')
+            ok, out = self.adb.shell(tar_cmd, device, timeout=600)
+            if ok:
+                self.adb.shell(f'su -c "chmod 666 {remote_tar}"', device)
+                pull_ok, _ = self.adb.pull(remote_tar, archive_local, device, timeout=600)
+                self.adb.shell(f'su -c "rm -f {remote_tar}"', device)
+                if pull_ok and archive_local.exists():
+                    self.log(f"OK files archive: {archive_name} "
+                             f"({archive_local.stat().st_size:,} bytes)", 'success')
+                    manifest.append(f"File archive: {archive_name}")
+                    manifest.append("Archived paths:")
+                    manifest += [f"  {p}" for p in existing]
+                else:
+                    self.log("Tar pull failed.", 'error')
+            else:
+                self.log(f"tar failed: {(out or '')[:200]}", 'error')
+        else:
+            self.log("No readable critical file paths (partition images still saved).", 'warning')
+
+        # 2b) Package partition images as a reference-style NVRAM zip
+        #     (entries named nvram.img / nvdata.img / ... like standard MTK backups)
+        zip_path = folder / f"{codename}_nvram__{stamp}.zip"
+        try:
+            with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
+                for img in sorted(part_dir.glob("*.img")):
+                    # stored file is "<part>_<stamp>.img"; archive as "<part>.img"
+                    stem = img.name.split('_')[0]
+                    zf.write(img, arcname=f"{stem}.img")
+            if zip_path.exists() and zip_path.stat().st_size > 0:
+                # convenience copy next to other backups
+                try:
+                    shutil.copy2(zip_path, self.backup_dir / zip_path.name)
+                except Exception:
+                    pass
+                manifest.append(f"NVRAM zip: {zip_path.name}")
+                self.log(f"NVRAM zip created: {zip_path.name}", 'success')
+        except Exception as e:
+            self.log(f"Zip packaging failed: {e}", 'warning')
+
+        # 3) Checksums
+        manifest.append("")
+        manifest.append("Checksums (MD5):")
+        for f in sorted(folder.rglob('*')):
+            if f.is_file():
+                h = hashlib.md5()
+                with open(f, 'rb') as fh:
+                    for chunk in iter(lambda: fh.read(1 << 20), b''):
+                        h.update(chunk)
+                manifest.append(f"  {h.hexdigest().upper()}  {f.relative_to(folder)}")
+
+        (folder / "MANIFEST.txt").write_text("\n".join(manifest), encoding='utf-8')
+        self.log(f"Critical backup complete: {folder}", 'success')
+        return folder
+
+    def list_critical_backups(self):
+        if not self.backup_dir.exists():
+            return []
+        return sorted([p for p in self.backup_dir.glob('critical_*') if p.is_dir()],
+                      reverse=True)
+
+    def restore_critical(self, backup_folder, profile, device=None,
+                         restore_files=True, restore_partitions=True):
+        """Write a critical backup back: extract file tar and/or dd images."""
+        folder = Path(backup_folder)
+        if not folder.exists():
+            self.log(f"Backup folder not found: {folder}", 'error')
+            return False
+
+        if not device:
+            devs = self.adb.get_devices()
+            if not devs:
+                self.log("No ADB device for restore.", 'error')
+                return False
+            device = devs[0]
+
+        ok_any = False
+
+        # 1) Critical files archive
+        if restore_files:
+            tars = sorted(folder.glob('*.tar.gz'))
+            if tars:
+                archive = tars[-1]
+                remote_tar = f"/data/local/tmp/{archive.name}"
+                self.log(f"-> push {archive.name}", 'cmd')
+                push_ok, _ = self.adb.push(archive, remote_tar, device, timeout=600)
+                if push_ok:
+                    self.adb.shell(f'su -c "chmod 666 {remote_tar}"', device)
+                    extract = f'su -c "tar -xzf {remote_tar} -C /"'
+                    self.log("-> extract to /", 'cmd')
+                    ok, out = self.adb.shell(extract, device, timeout=600)
+                    self.adb.shell(f'su -c "rm -f {remote_tar}"', device)
+                    if ok:
+                        ok_any = True
+                        self.log("Critical files restored.", 'success')
+                    else:
+                        self.log(f"Extract failed: {(out or '')[:200]}", 'error')
+            else:
+                self.log("No tar.gz file archive in backup.", 'warning')
+
+        # 2) Partition images
+        if restore_partitions:
+            part_dir = folder / "partitions"
+            search_dir = part_dir if part_dir.exists() else folder
+            # Temporarily point restore_partitions at this folder layout by
+            # matching {part}_*.img (works in both folder and partitions/).
+            old_dir = self.backup_dir
+            try:
+                # restore_partitions uses self.backup_dir glob; emulate via direct loop:
+                parts, _ = self.critical_targets(profile)
+                for part in parts:
+                    imgs = sorted(search_dir.glob(f"{part}_*.img"))
+                    if not imgs:
+                        continue
+                    img = imgs[-1]
+                    block = self._block_path(part, device)
+                    remote = f"/data/local/tmp/restore_{part}.img"
+                    if self.adb.push(img, remote, device, timeout=600)[0]:
+                        self.adb.shell(f'su -c "chmod 666 {remote}"', device)
+                        dd = f'su -c "dd if={remote} of={block} bs=4096"'
+                        ok, _ = self.adb.shell(dd, device, timeout=600)
+                        if ok:
+                            ok_any = True
+                            self.log(f"Partition written: {part}", 'success')
+                        else:
+                            self.log(f"Partition write failed: {part}", 'error')
+                        self.adb.shell(f'su -c "rm -f {remote}"', device)
+            finally:
+                self.backup_dir = old_dir
+
+        if ok_any:
+            self.adb.shell('sync', device)
+            self.log("Restore finished. Reboot the device, then verify IMEI.", 'success')
+        return ok_any
+
+    # Known MTK radio/NV partitions that are safe to write from an NVRAM zip.
+    NVRAM_ZIP_ALLOWED = {
+        'nvram', 'nvdata', 'nvcfg', 'protect1', 'protect2',
+        'proinfo', 'seccfg',
+    }
+
+    def restore_nvram_zip(self, zip_path, device=None):
+        """Write partition images contained in a standard MTK NVRAM backup zip.
+
+        Accepts the same layout as the reference `*_nvram__*.zip` archives
+        (nvram.img, nvdata.img, nvcfg.img, protect1/2.img, proinfo.img,
+        seccfg.img). Other entries (vbmeta, firmware...) are ignored.
+        """
+        zp = Path(zip_path)
+        if not zp.exists() or not zipfile.is_zipfile(zp):
+            self.log(f"Not a valid NVRAM zip: {zip_path}", 'error')
+            return False
+
+        if not device:
+            devs = self.adb.get_devices()
+            if not devs:
+                self.log("No ADB/TWRP device for NVRAM zip restore.", 'error')
+                return False
+            device = devs[0]
+
+        tmp = Path(tempfile.mkdtemp(prefix="nvram_zip_"))
+        written = []
+        try:
+            with zipfile.ZipFile(zp) as zf:
+                zf.extractall(tmp)
+
+            images = sorted(tmp.rglob("*.img"))
+            if not images:
+                self.log("Zip contains no .img files.", 'error')
+                return False
+
+            for img in images:
+                part = img.name.split('.')[0].lower()
+                if part not in self.NVRAM_ZIP_ALLOWED:
+                    self.log(f"Skip non-NV image: {img.name}", 'info')
+                    continue
+                block = self._block_path(part, device)
+                remote = f"/data/local/tmp/zip_{part}.img"
+                self.log(f"-> restore {part} <- {img.name}", 'cmd')
+                if not self.adb.push(img, remote, device, timeout=600)[0]:
+                    self.log(f"Push failed: {part}", 'error')
+                    continue
+                self.adb.shell(f'su -c "chmod 666 {remote}"', device)
+                ok, out = self.adb.shell(
+                    f'su -c "dd if={remote} of={block} bs=4096"', device, timeout=600)
+                if not ok:
+                    ok, out = self.adb.shell(
+                        f'dd if={remote} of={block} bs=4096', device, timeout=600)
+                if ok:
+                    written.append(part)
+                    self.log(f"OK wrote {part}", 'success')
+                else:
+                    self.log(f"dd failed for {part}: {(out or '')[:160]}", 'error')
+                self.adb.shell(f'su -c "rm -f {remote}"', device)
+
+            self.adb.shell('sync', device)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+        if written:
+            self.log(f"NVRAM zip restore complete: {', '.join(written)}. Reboot and verify IMEI.",
+                     'success')
+            return True
+        self.log("No allowed NVRAM partitions were written.", 'error')
+        return False
+
     def erase_modemst(self):
         """Reboot to fastboot and erase modemst1/modemst2 (resets IMEI cache)."""
         self.log("Rebooting to fastboot...", 'info')
@@ -2630,6 +2978,52 @@ class IMEIFRPToolApp:
     APP_VERSION = "v1.2.0"
 
     GUIDES = {
+        'garnet_flow': {
+            'title': 'Redmi Note 13 Pro 5G (garnet) — Realistic Repair Guide',
+            'icon': '📱',
+            'badge': 'Snapdragon 7s Gen 2 · HyperOS · Secure NV / Board-ID gating',
+            'intro': ('This 2023+ device is much more locked than the older Tucana. Our app can '
+                      'detect it, open/drive Diag, back up and restore YOUR OWN radio data, but a '
+                      'free software-only IMEI CHANGE is usually blocked. Read before acting.'),
+            'steps': [
+                '1. Confirm the exact model: Settings → About phone, or adb shell '
+                '"getprop ro.product.device" must say garnet; model codes: 2312DRA50G / '
+                '2312DRA50C / 2312DRA50I / 2312CRAD3C.',
+                '2. Read Board ID: getprop ro.boot.hwc / ro.boot.hwlevel / ro.boot.hwversion '
+                '/ ro.product.cert (technician flow targets HW level P0.1 / P1).',
+                '3. Diag WITHOUT root (some HyperOS builds): open the dialer and enter '
+                '*#*#73694364#*#*  → the Diag/repair menu enables the diagnostic port. '
+                'This does NOT work on every region/build (EEA ROMs often block it). '
+                'With root: setprop sys.usb.config diag,diag_mdm,adb.',
+                '4. With Diag open, use this app: Connect tab / Repair tab → Detect, then '
+                'Backup QCN and Backup Partitions (modemst1/modemst2/fsg/fsc/persist). '
+                'Keep these — they are the only free recovery source.',
+                '5. If the IMEI was lost after a bad flash and you have THIS phone’s own '
+                'QCN/modemst backup: restore it with this app (Restore / QPST Restore). '
+                'Restoring own calibration data is the supported repair.',
+                '6. IMEI CHANGE / null-IMEI repair on locked garnet: the technician scene uses a '
+                'mainboard resistor change to force Board ID P0.1/P1 (reported values vary by '
+                'model: ~3.2K / 33K / 47K / 100K), then DFT Pro "NV method" or an authorized '
+                'server/auth-EDL tool. This hardware + paid-auth path is outside what this free '
+                'ADB/Diag/QCN app can safely reproduce.',
+                '7. LOCKED BOOTLOADER WARNING: never erase EFS/modemst/fsg or run Zero NV on a '
+                'locked garnet — HyperOS shows "System destroyed" / bootloops. Use the NV method '
+                'or unlock the bootloader first (Xiaomi unlock policy + waiting period apply; data wipes).',
+                '8. If you unlocked BL + root (Magisk): Diag NV550 direct write and patched-QCN '
+                'restore can be TRIED, but secure NV/RSA checks may still reject a changed IMEI '
+                'or show nvdata corrupt. Own-backup restore remains reliable.',
+                '9. For a phone still under warranty with original-IMEI loss, Xiaomi service / '
+                'an authorized repair center is the safest route.',
+            ],
+            'warn': [
+                ('error', 'Do NOT Zero-NV / erase EFS on a bootloader-locked garnet: high brick/bootloop risk.'),
+                ('warning', 'Board resistor modification requires microsoldering and correct value per model; wrong value can kill USB/boot.'),
+                ('warning', 'A QCN from another garnet will not work: modemst/EFS is device-keyed; RSA-protected IMEI1 repair needs authorization.'),
+                ('info', 'Changing IMEI is illegal in many countries; repair only the original IMEI lost by flashing.'),
+            ],
+            'ack': 'I understand garnet is secure/Board-ID gated and that free software IMEI change is not guaranteed.',
+            'auto': None,
+        },
         'tucana_flow': {
             'title': 'Tucana (Mi Note 10) Verified 14-Step Flow',
             'icon': '⭐',
@@ -3506,7 +3900,9 @@ class IMEIFRPToolApp:
             self.repair_profile_labels[field] = val
         ttk.Button(b1, text="🔍  Detect / Verify Device",
                    style='Primary.TButton',
-                   command=self.repair_detect).pack(fill=tk.X, pady=(8, 0))
+                   command=self.repair_detect).pack(fill=tk.X, pady=(8, 3))
+        ttk.Button(b1, text="📖  Device-Specific Repair Guide",
+                   command=self.repair_device_guide).pack(fill=tk.X)
 
         c2, b2 = self._card(left, "Repair Input", "🔧")
         c2.pack(fill=tk.X, pady=(0, 10))
@@ -3596,6 +3992,25 @@ class IMEIFRPToolApp:
                               padx=3, pady=3)
         grid.columnconfigure(0, weight=1)
         grid.columnconfigure(1, weight=1)
+
+        # Critical IMEI/NV files backup & write
+        cc, cb = self._card(left, "Critical IMEI Data", "🧬")
+        cc.pack(fill=tk.X, pady=(0, 10))
+        tk.Label(cb,
+                  text=("Backs up the actual IMEI-bearing data: modemst1/2, fsg, fsc, "
+                        "persist images AND the EFS/NV files (/efs/imei, nv_data, "
+                        "/persist/rfs, NVRAM/NVDATA for MTK). Restore writes them back."),
+                  bg=COLORS['card'], fg=COLORS['muted'],
+                  font=("Segoe UI", 8), wraplength=330, justify=tk.LEFT
+                  ).pack(anchor='w', pady=(0, 8))
+        ttk.Button(cb, text="💾  Backup Critical IMEI Data",
+                   style='Primary.TButton',
+                   command=self.critical_backup).pack(fill=tk.X, pady=2)
+        ttk.Button(cb, text="♻  Write / Restore Critical Backup",
+                   style='Danger.TButton',
+                   command=self.critical_restore).pack(fill=tk.X, pady=2)
+        ttk.Button(cb, text="📦  Flash NVRAM .zip (MTK reference backups)",
+                   command=self.critical_restore_zip).pack(fill=tk.X, pady=2)
 
         c5, b5 = self._card(left, "Backups", "📁")
         c5.pack(fill=tk.X)
@@ -4544,8 +4959,33 @@ class IMEIFRPToolApp:
                      'success', 'repair')
             self.log(f"Method: {profile.get('imei_method')} | {profile.get('notes')}",
                      'info', 'repair')
+            if profile.get('capability') == 'limited':
+                self.log("LIMITED/SECURE DEVICE: free software IMEI change may be blocked. "
+                         "Open 'Device-Specific Repair Guide' before any erase/write.", 'warning', 'repair')
             return True, key
         self.run_task("Detecting device", task)
+
+    def repair_device_guide(self):
+        """Open the guide matching the connected/cached device codename."""
+        key = 'imei_repair'
+        codename = ''
+        try:
+            devices = self.adb.get_devices()
+            if devices:
+                codename = (self.adb.get_prop('ro.product.device', devices[0]) or '').strip().lower()
+        except Exception:
+            codename = ''
+        if not codename:
+            for field, lbl in self.repair_profile_labels.items():
+                if field == 'Codename':
+                    codename = (lbl.cget('text') or '').strip().lower()
+        if codename == 'garnet':
+            key = 'garnet_flow'
+        elif codename == 'tucana':
+            key = 'tucana_flow'
+        elif codename in DEVICE_PROFILES:
+            key = 'imei_repair'
+        self.open_guide_async(key)
 
     def repair_use_imei_tab(self):
         value = self.new_imei_var.get().strip()
@@ -4968,6 +5408,103 @@ class IMEIFRPToolApp:
 
         self.run_task("One-click IMEI repair",
                       lambda: self.guided_flow('imei_repair', action))
+
+    # ==================================================================
+    # Critical IMEI data backup / restore handlers
+    # ==================================================================
+    def critical_backup(self):
+        def task():
+            devices = self.adb.get_devices()
+            if not devices:
+                self._ui(messagebox.showerror, "No Device",
+                         "Connect a rooted Android or a TWRP recovery shell first.")
+                return False, "no device"
+            dev = devices[0]
+            _k, profile, _cn, _s = self.repair_manager.detect_profile(dev)
+            folder = self.repair_manager.backup_critical(profile, dev)
+            if folder:
+                self._ui(messagebox.showinfo, "Critical Backup Complete",
+                         f"IMEI-bearing data saved to:\n{folder}\n\n"
+                         "Keep this folder safe — it is the true restore point.")
+                return True, str(folder)
+            self._ui(messagebox.showerror, "Critical Backup",
+                     "Backup failed. Root (or TWRP) is required for raw EFS/NV read. "
+                     "See the Repair Log.")
+            return False, "failed"
+        self.run_task("Critical IMEI backup", task)
+
+    def critical_restore(self):
+        backups = self.repair_manager.list_critical_backups()
+        chosen = None
+        if backups:
+            latest = backups[0]
+            use_latest = messagebox.askyesno(
+                "Restore Critical Data",
+                f"Restore the latest critical backup?\n\n{latest.name}\n\n"
+                "Yes = latest backup · No = choose another folder")
+            if use_latest:
+                chosen = latest
+        if chosen is None:
+            initial = str(self.repair_manager.backup_dir)
+            path = filedialog.askdirectory(
+                title="Select a critical_* backup folder", initialdir=initial)
+            if not path:
+                return
+            chosen = Path(path)
+
+        if not messagebox.askyesno(
+                "Confirm Write to Phone",
+                "This OVERWRITES the phone's EFS/NV files and radio partitions "
+                "(modemst/fsg/persist) with the selected backup.\n\n"
+                "Proceed only if this backup belongs to THIS exact device.\n\nContinue?"):
+            return
+
+        folder = chosen
+
+        def task():
+            devices = self.adb.get_devices()
+            if not devices:
+                self._ui(messagebox.showerror, "No Device",
+                         "Connect a rooted Android or TWRP shell.")
+                return False, "no device"
+            dev = devices[0]
+            _k, profile, _cn, _s = self.repair_manager.detect_profile(dev)
+            ok = self.repair_manager.restore_critical(folder, profile, dev)
+            if ok:
+                self._ui(messagebox.showinfo, "Critical Restore",
+                         "Critical IMEI data written back.\nReboot the phone, then Verify IMEI.")
+            else:
+                self._ui(messagebox.showerror, "Critical Restore",
+                         "Restore failed. See the Repair Log.")
+            return ok, "critical restore"
+        self.run_task("Critical IMEI restore", task)
+
+    def critical_restore_zip(self):
+        path = filedialog.askopenfilename(
+            title="Select MTK NVRAM backup zip",
+            filetypes=[("NVRAM zip", "*.zip"), ("All files", "*.*")],
+            initialdir=r"D:\1Github\tel-yedek" if Path(r"D:\1Github\tel-yedek").exists() else None)
+        if not path:
+            return
+        if not zipfile.is_zipfile(path):
+            messagebox.showerror("NVRAM Zip", "Selected file is not a valid zip.")
+            return
+        if not messagebox.askyesno(
+                "Flash NVRAM Zip",
+                "This writes nvram/nvdata/nvcfg/protect/proinfo/seccfg images from the zip "
+                "to the matching partitions.\n\nUse only a backup made for THIS device.\nContinue?"):
+            return
+
+        def task():
+            ok = self.repair_manager.restore_nvram_zip(path)
+            if ok:
+                self._ui(messagebox.showinfo, "NVRAM Zip",
+                         "NVRAM partitions written. Reboot and verify IMEI.")
+            else:
+                self._ui(messagebox.showerror, "NVRAM Zip",
+                         "No allowed NVRAM images were written. See the Repair Log.")
+            return ok, "nvram zip"
+        self.run_task("Restore NVRAM zip", task)
 
     # ==================================================================
     # Tucana verified-flow handlers + direct Diag NV
