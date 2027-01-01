@@ -2,17 +2,21 @@
 
 Professional IMEI fix and FRP unlock tool in the style of DFTPro and Chimera.
 
-![Version](https://img.shields.io/badge/version-1.0.0-blue)
+![Version](https://img.shields.io/badge/version-1.1.0-blue)
 ![Python](https://img.shields.io/badge/python-3.8+-green)
 ![Platform](https://img.shields.io/badge/platform-Windows-red)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
 ## Features
 
-### Device Management
-- ADB, Fastboot and EDL mode support
-- Automatic device detection
-- Real-time device information
+### Connect & Device Management
+- Dedicated **Connect** tab: live ADB/Fastboot/EDL/Diag status, including `unauthorized`, recovery and sideload states
+- **Wireless ADB for Android 11+**: 6-digit pairing (`adb pair`), connect and mDNS discovery — no USB cable needed after enabling Wireless debugging
+- **USB → Wi-Fi ADB** one-click (`adb tcpip 5555` + automatic IP)
+- Step-by-step USB debugging guide with brand-specific notes and RSA authorization help
+- Recovery / ADB Sideload support for phones where normal debugging is off
+- Honest advanced routes for locked devices: FRP bypass, Fastboot, EDL 9008, MediaTek BROM/mtkclient
+- ADB, Fastboot and EDL mode support with automatic device detection and real-time device information
 
 ### IMEI Fix
 - **Samsung**: 5 methods (persist.prop, EFS partition, NVRM, Knox, Fastboot)
@@ -26,7 +30,7 @@ Professional IMEI fix and FRP unlock tool in the style of DFTPro and Chimera.
 - **Generic**: 5 methods (GMS, Accounts, Wizard, FRP Props, Sensors)
 
 ### IMEI Repair (One-Click)
-- Dedicated **IMEI Repair** tab (DFTPro style)
+- Dedicated **IMEI Repair** tab with a modern light card UI
 - Device profiles: **Xiaomi Mi Note 10 (tucana)**, Samsung (Qualcomm), Xiaomi (MediaTek), Generic Qualcomm, Generic MediaTek
 - One-click flow: verify device -> root check -> backup partitions (`modemst1`, `modemst2`, `fsg`, `fsc`, `persist` / `nvram`, `nvdata`, `protect1`, `protect2`) -> enable Diag mode -> QCN backup -> EDL 9008 + QFIL QCN import
 - Extra repair tools:
@@ -37,6 +41,16 @@ Professional IMEI fix and FRP unlock tool in the style of DFTPro and Chimera.
   - Network Fix (APN / data / radio reset)
   - Charging Fix (battery stats reset)
 - QFIL (Qualcomm QPST) is auto-detected and launched when installed
+
+### Mode Guidance & Safety
+- Every sensitive action shows a **step-by-step Mode Guide** before running:
+  required mode (ADB+root / Fastboot / EDL 9008 / Diag+QFIL), live detection of
+  ADB, Fastboot, Qualcomm 9008 and Diag COM ports, and root status
+- Automatic mode switching (`adb reboot bootloader`, `adb reboot edl`) with device wait
+- Destructive actions are gated: modemst erase requires a backup or explicit risk
+  acknowledgement; QCN write requires model-match acknowledgement; FRP fastboot
+  only touches the `frp` partition
+- Long operations run in background threads; the UI and logs stay responsive
 
 ### Supported Brands
 - Samsung, Xiaomi, Huawei, Oppo, Vivo, Realme, OnePlus, LG, Sony, Motorola
@@ -92,6 +106,13 @@ run.bat
 
 ## Usage
 
+### Connect First
+
+1. Open the **Connect** tab and click **Rescan**.
+2. If the phone boots normally, follow **Enable USB Debugging** (or use **Wireless ADB** pairing on Android 11+).
+3. If the phone is locked at setup/FRP, use the **FRP Unlock** tab; for hard-locked devices use the Recovery / Fastboot / EDL / BROM route buttons in Connect.
+4. The status pill shows the detected mode: ADB, Fastboot, EDL 9008, Diag, Recovery or Unauthorized.
+
 ### IMEI Fix
 
 1. **Device Tab**: Connect your device and select the connection mode
@@ -143,8 +164,14 @@ IMEI-FRP-Tool/
 
 ## Download
 
-- **IMEI-FRP-Tool-Pro.exe**: [Download](https://github.com/skizilisik/IMEI-FRP-Tool/releases/download/v1.0.0/IMEI-FRP-Tool-Pro.exe)
+- **Latest release (IMEI-FRP-Tool-Pro.exe)**: [Download](https://github.com/skizilisik/IMEI-FRP-Tool/releases/latest/download/IMEI-FRP-Tool-Pro.exe)
+- **All releases**: [Releases](https://github.com/skizilisik/IMEI-FRP-Tool/releases)
 - **Source Code**: [GitHub](https://github.com/skizilisik/IMEI-FRP-Tool)
+
+> The tool automatically finds `adb`/`fastboot` on PATH, in `C:\platform-tools`,
+> the Android SDK folder, or next to the executable. Install
+> [Android Platform Tools](https://developer.android.com/tools/releases/platform-tools)
+> if they are missing.
 
 ## License
 
