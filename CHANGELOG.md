@@ -1,103 +1,96 @@
 # Changelog
 
-TÃ¼m Ã¶nemli deÄŸiÅŸiklikler bu dosyada belgelenmektedir.
+All notable changes to this project are documented in this file.
 
 ## [1.0.0] - 2027-01-01
 
-### âœ¨ Yeni Ã–zellikler
+### New Features
 
 #### IMEI Fix
-- âœ… **Samsung IMEI Fix** - 4 farklÄ± yÃ¶ntem:
-  - persist.prop Ã¼zerinden IMEI yazma
-  - EFS partition'a doÄŸrudan yazma
-  - NVRM (Snapdragon) gÃ¼ncelleme
-  - Fastboot modunda IMEI yazma
-  
-- âœ… **Xiaomi IMEI Fix** - 5 farklÄ± yÃ¶ntem:
-  - persist partition'a yazma
-  - Mi System prop gÃ¼ncelleme
-  - NVRM offset (MediaTek) gÃ¼ncelleme
-  - Fastboot modunda IMEI yazma
-  - Modem partition gÃ¼ncelleme
+- **Samsung IMEI Fix** - 5 methods:
+  - persist.prop IMEI writing
+  - EFS partition direct write
+  - NVRM (Snapdragon) update
+  - Knox IMEI
+  - Fastboot mode IMEI write
 
-- âœ… **MediaTek NVRM DesteÄŸi**
-  - NVRM offset bilgileri
-  - SP Flash Tool entegrasyonu
-  
-- âœ… **Rastgele IMEI OluÅŸturma**
-  - Luhn algoritmasÄ± ile geÃ§erli IMEI
-  - 15 haneli kontrol
+- **Xiaomi IMEI Fix** - 5 methods:
+  - persist partition write
+  - Mi System prop update
+  - NVRM offset (MediaTek) update
+  - Modem partition update
+  - Fastboot mode IMEI write
 
-#### FRP KÄ±rma
-- âœ… **Samsung FRP Unlock** - 6 yÃ¶ntem:
-  - persist.prop FRP disable
-  - Knox FRP temizleme
-  - Google account temizleme
-  - Setup wizard temizleme
-  - Backup restore ayarlarÄ± temizleme
-  - Fastboot modunda FRP temizleme
+- **MediaTek NVRM Support**
+  - NVRM offset info (0x6000, 0x6010)
+  - SP Flash Tool integration
 
-- âœ… **Xiaomi FRP Unlock** - 6 yÃ¶ntem:
+- **Random IMEI Generation**
+  - Valid IMEI with Luhn algorithm
+  - 15-digit validation
+
+#### FRP Bypass
+- **Samsung FRP Unlock** - 6 methods:
+  - persist FRP disable
+  - Knox FRP cleanup
+  - Google account cleanup
+  - Setup wizard cleanup
+  - Backup restore settings cleanup
+  - Fastboot mode FRP erase
+
+- **Xiaomi FRP Unlock** - 5 methods:
   - Mi Account FRP disable
-  - Mi Cloud temizleme
-  - Google account temizleme
-  - Setup wizard temizleme
-  - Mi Unlock token temizleme
-  - Fastboot modunda FRP temizleme
+  - Mi Cloud cleanup
+  - Google account cleanup
+  - Setup wizard cleanup
+  - Fastboot mode FRP erase
 
-- âœ… **Genel FRP Unlock** - 6 yÃ¶ntem:
-  - Google Services temizleme
-  - Account database temizleme
-  - Setup wizard temizleme
-  - FRP properties temizleme
-  - Backup ayarlarÄ± temizleme
-  - Sensors settings temizleme
+- **Generic FRP Unlock** - 5 methods:
+  - Google Services cleanup
+  - Account database cleanup
+  - Setup wizard cleanup
+  - FRP properties cleanup
+  - Sensors settings cleanup
 
-#### NVRM DÃ¼zenleme
-- âœ… NVRM okuma/yazma
-- âœ… NVRM yedekleme/geri yÃ¼kleme
-- âœ… Offset dÃ¼zenleme
+#### User Interface
+- Modern dark theme (DFTPro/Chimera style)
+- Tabbed structure (IMEI Fix, FRP Unlock, Device Info, Log)
+- Real-time log system
+- Detailed command logging
+- Progress indicators
+- Notification messages
 
-#### Bloatware KaldÄ±rma
-- âœ… YÃ¼klÃ¼ paketleri listeleme
-- âœ… Sistem uygulamalarÄ±nÄ± kaldÄ±rma
-- âœ… YaygÄ±n bloatware paketleri
+### Technical Improvements
+- ADB integration
+- Fastboot integration
+- EDL mode support (Qualcomm)
+- Automatic device detection
+- Multi-device support
+- 10+ brand support (Samsung, Xiaomi, Huawei, Oppo, Vivo, Realme, OnePlus, LG, Sony, Motorola)
 
-#### KullanÄ±cÄ± ArayÃ¼zÃ¼
-- âœ… Modern dark theme (DFTPro/Chimera tarzÄ±)
-- âœ… Sekmeli yapÄ± (Cihaz, IMEI, FRP, NVRM, Bloatware, Log)
-- âœ… GerÃ§ek zamanlÄ± log sistemi
-- âœ… Ä°lerleme gÃ¶stergeleri
-- âœ… Bildirim mesajlarÄ±
+### Bug Fixes
+- Fixed invalid escape sequence errors
+- Fixed connection_mode attribute error
+- Fixed run.bat file path error
+- Fixed UTF-8 BOM encoding issue
+- Fixed Turkish character encoding on GitHub
 
-### ğŸ”§ Teknik Ä°yileÅŸtirmeler
-- âœ… ADB entegrasyonu
-- âœ… Fastboot entegrasyonu
-- âœ… EDL modu desteÄŸi (Qualcomm)
-- âœ… Otomatik cihaz algÄ±lama
-- âœ… Ã‡oklu cihaz desteÄŸi
-
-### ğŸ› Hata DÃ¼zeltmeleri
-- âœ… Invalid escape sequence hatalarÄ± dÃ¼zeltildi
-- âœ… connection_mode attribute hatasÄ± dÃ¼zeltildi
-- âœ… run.bat dosya yolu hatasÄ± dÃ¼zeltildi
-
-### ğŸ“¦ Paketleme
-- âœ… requirements.txt
-- âœ… run.bat (Windows baÅŸlatÄ±cÄ±)
-- âœ… .gitignore
-- âœ… README.md
-- âœ… CHANGELOG.md
+### Packaging
+- requirements.txt
+- run.bat (Windows launcher)
+- .gitignore
+- README.md
+- CHANGELOG.md
+- IMEI-FRP-Tool-Pro.exe (PyInstaller build)
 
 ---
 
-## Gelecek SÃ¼rÃ¼mler
+## Future Versions
 
-### Planlanan Ã–zellikler
-- ğŸ”® .exe olarak derleme (PyInstaller)
-- ğŸ”® Online IMEI veritabanÄ±
-- ğŸ”® Otomatik cihaz algÄ±lama ve model bilgisi
-- ğŸ”® Batch iÅŸlem desteÄŸi
-- ğŸ”® Yedekleme/geri yÃ¼kleme sistemi
-- ğŸ”® TÃ¼rkÃ§e/Ä°ngilizce dil desteÄŸi
-- ğŸ”® Daha fazla marka desteÄŸi (Oppo, Vivo, Realme, vb.)
+### Planned Features
+- Online IMEI database
+- Automatic device detection and model info
+- Batch process support
+- Backup/restore system
+- Multi-language support
+- More brand support
