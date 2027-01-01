@@ -25,6 +25,19 @@ Professional IMEI fix and FRP unlock tool in the style of DFTPro and Chimera.
 - **Xiaomi**: 5 methods (Mi Account, Mi Cloud, Google, Wizard, Fastboot)
 - **Generic**: 5 methods (GMS, Accounts, Wizard, FRP Props, Sensors)
 
+### IMEI Repair (One-Click)
+- Dedicated **IMEI Repair** tab (DFTPro style)
+- Device profiles: **Xiaomi Mi Note 10 (tucana)**, Samsung (Qualcomm), Xiaomi (MediaTek), Generic Qualcomm, Generic MediaTek
+- One-click flow: verify device -> root check -> backup partitions (`modemst1`, `modemst2`, `fsg`, `fsc`, `persist` / `nvram`, `nvdata`, `protect1`, `protect2`) -> enable Diag mode -> QCN backup -> EDL 9008 + QFIL QCN import
+- Extra repair tools:
+  - Enable Diag Mode
+  - Backup QCN / EFS
+  - Restore From Backup (root `dd` or fastboot flash)
+  - Erase modemst1/modemst2
+  - Network Fix (APN / data / radio reset)
+  - Charging Fix (battery stats reset)
+- QFIL (Qualcomm QPST) is auto-detected and launched when installed
+
 ### Supported Brands
 - Samsung, Xiaomi, Huawei, Oppo, Vivo, Realme, OnePlus, LG, Sony, Motorola
 
@@ -94,6 +107,14 @@ run.bat
    - Select the unlock method for your device brand
    - Start the process
 
+### IMEI Repair
+
+1. **IMEI Repair Tab**:
+   - Click **Detect / Verify Device** to see codename, profile, chipset and SoC
+   - Enter a new IMEI (or copy it from the IMEI Fix tab) and optionally select a QCN file
+   - Click **ONE-CLICK IMEI REPAIR** to run the full flow
+   - Use the tool buttons for individual steps (Diag mode, backup, restore, erase modemst, EDL + QCN, Network Fix, Charging Fix)
+
 ### Logging
 
 All operations are logged to `imei_frp_tool.log`. You can view and export logs from the interface.
@@ -117,6 +138,7 @@ IMEI-FRP-Tool/
 - `FastbootHelper`: For Fastboot commands
 - `IMEIManager`: For IMEI operations
 - `FRPUnlocker`: For FRP unlock operations
+- `RepairManager`: One-click IMEI repair (profiles, diag, backup/restore, QCN/EDL, network/charging fix)
 - `IMEIFRPToolApp`: Main GUI application
 
 ## Download
