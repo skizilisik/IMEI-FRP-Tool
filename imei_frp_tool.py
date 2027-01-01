@@ -314,6 +314,55 @@ FRP_METHODS = {
     }
 }
 
+# Device profiles for IMEI Repair tab (tucana + generic chipsets)
+DEVICE_PROFILES = {
+    'tucana': {
+        'name': 'Xiaomi Mi Note 10',
+        'brand': 'Xiaomi',
+        'chipset': 'qualcomm',
+        'soc': 'SM7150 (Snapdragon 730G)',
+        'partitions': ['modemst1', 'modemst2', 'fsg', 'fsc', 'persist'],
+        'imei_method': 'qcn_edl',
+        'notes': 'IMEI lives in modemst1/modemst2. Real repair needs EDL 9008 + QCN file.'
+    },
+    'samsung_qualcomm': {
+        'name': 'Samsung (Qualcomm)',
+        'brand': 'Samsung',
+        'chipset': 'qualcomm',
+        'soc': 'Snapdragon',
+        'partitions': ['modemst1', 'modemst2', 'fsg', 'fsc', 'persist'],
+        'imei_method': 'qcn_edl',
+        'notes': 'EFS/modemst partitions. Backup first!'
+    },
+    'xiaomi_mtk': {
+        'name': 'Xiaomi (MediaTek)',
+        'brand': 'Xiaomi',
+        'chipset': 'mediatek',
+        'soc': 'MTK',
+        'partitions': ['nvram', 'nvdata', 'protect1', 'protect2'],
+        'imei_method': 'nvram_meta',
+        'notes': 'IMEI is stored in NVRAM. Use SP Flash Tool for physical NVRAM write.'
+    },
+    'generic_qualcomm': {
+        'name': 'Generic Qualcomm',
+        'brand': 'Generic',
+        'chipset': 'qualcomm',
+        'soc': 'Snapdragon',
+        'partitions': ['modemst1', 'modemst2', 'fsg', 'fsc', 'persist'],
+        'imei_method': 'qcn_edl',
+        'notes': 'Backup modemst1/modemst2 before any repair.'
+    },
+    'generic_mtk': {
+        'name': 'Generic MediaTek',
+        'brand': 'Generic',
+        'chipset': 'mediatek',
+        'soc': 'MTK',
+        'partitions': ['nvram', 'nvdata', 'protect1', 'protect2'],
+        'imei_method': 'nvram_meta',
+        'notes': 'IMEI is stored in NVRAM. Use SP Flash Tool for physical NVRAM write.'
+    }
+}
+
 
 class ADBHelper:
     """Helper class for ADB commands"""
@@ -996,6 +1045,436 @@ class FRPUnlocker:
         return success_count > 0, f"{success_count} methods passed"
 
 
+class RepairManager:
+    """One-click IMEI repair manager - DFTPro style"""
+
+    def __init__(self, adb, fastboot, log_callback=None):
+        self.adb = adb
+        self.fastboot = fastboot
+        self.log_callback = log_callback
+        self.backup_dir = Path("IMEI-Repair-Backup")
+
+    def log(self, message, level='info'):
+        if self.log_callback:
+            self.log_callback(message, level)
+        self.adb.log(f"REPAIR: {message}", level.upper())
+
+    # ---------- Helpers ----------
+
+    @staticmethod
+    def validate_imei(imei):
+        """Luhn check for a 15-digit IMEI."""
+        imei = (imei or '').strip()
+        if len(imei) != 15 or not imei.isdigit():
+            return False, "IMEI must be 15 digits"
+        total = 0
+        for i, ch in enumerate(reversed(imei)):
+            d = int(ch)
+            if i % 2 == 1:
+                d *= 2
+                if d > 9:
+                    d -= 9
+            total += d
+        if total % 10 != 0:
+            return False, "Invalid IMEI (Luhn check failed)"
+        return True, "IMEI is valid"
+
+    def find_qfil(self):
+        """Locate QFIL.exe (Qualcomm Flash Image Loader) if installed."""
+        candidates = [
+            r"C:\Program Files (x86)\Qualcomm\QPST\bin\QFIL.exe",
+            r"C:\Program Files\Qualcomm\QPST\bin\QFIL.exe",
+            r"C:\Qualcomm\QPST\bin\QFIL.exe",
+        ]
+        for c in candidates:
+            if Path(c).exists():
+                return c
+        import shutil
+        found = shutil.which('QFIL')
+        return found
+
+    def _block_path(self, part, device=None):
+        """Resolve the /dev/block path for a partition name."""
+        for base in ('/dev/block/by-name', '/dev/block/bootdevice/by-name'):
+            path = f"{base}/{part}"
+            self.log(f"-> Command: su -c \"ls {path}\"", 'info')
+            ok, out = self.adb.shell(f'su -c "ls {path}"', device)
+            if ok and ('No such file' not in out) and (part in out or 'block' in out or out.strip()):
+                return path
+        return f"/dev/block/by-name/{part}"
+
+    # ---------- Detection / profiles ----------
+
+    def get_soc(self, device=None):
+        """Read SoC / platform info from several props (varies by Android version)."""
+        for prop in ('ro.soc.model', 'ro.board.platform', 'ro.hardware', 'ro.product.board'):
+            val = (self.adb.get_prop(prop, device) or '').strip()
+            if val:
+                return val
+        return ''
+
+    def detect_profile(self, device=None):
+        """Detect device codename and pick the matching profile."""
+        codename = (self.adb.get_prop('ro.product.device', device) or '').strip().lower()
+        manufacturer = (self.adb.get_prop('ro.product.manufacturer', device) or '').strip()
+        soc = self.get_soc(device)
+        soc_l = soc.lower()
+
+        profile_key = None
+        if codename in DEVICE_PROFILES:
+            profile_key = codename
+        elif ('mt' in soc_l and soc_l[:2] == 'mt') or 'mediatek' in soc_l or 'helio' in soc_l or 'dimensity' in soc_l:
+            profile_key = 'xiaomi_mtk' if manufacturer.lower() == 'xiaomi' else 'generic_mtk'
+        elif 'qualcomm' in soc_l or 'snapdragon' in soc_l or soc_l.startswith('sm') or 'msm' in soc_l:
+            profile_key = 'samsung_qualcomm' if manufacturer.lower() == 'samsung' else 'generic_qualcomm'
+        elif manufacturer.lower() == 'samsung':
+            profile_key = 'samsung_qualcomm'
+        elif manufacturer.lower() == 'xiaomi':
+            profile_key = 'generic_qualcomm'
+
+        profile_key = profile_key or 'generic_qualcomm'
+        profile = DEVICE_PROFILES.get(profile_key, DEVICE_PROFILES['generic_qualcomm'])
+        return profile_key, profile, codename, soc
+
+    def verify_device(self, expected_codename=None, device=None):
+        """Verify the connected device matches the expected codename."""
+        codename = (self.adb.get_prop('ro.product.device', device) or '').strip().lower()
+        if not codename:
+            self.log("Device codename could not be read", 'error')
+            return False, "No device / cannot read ro.product.device"
+
+        if expected_codename and codename != expected_codename.lower():
+            self.log(f"Codename mismatch: expected '{expected_codename}', got '{codename}'", 'error')
+            return False, f"Mismatch: {codename} != {expected_codename}"
+
+        self.log(f"Device verified: {codename}", 'success')
+        return True, codename
+
+    def check_root(self, device=None):
+        """Check whether ADB root / su is available."""
+        success, output = self.adb.shell('su -c id', device)
+        is_root = success and ('uid=0' in output)
+        self.log(f"Root available: {is_root}", 'success' if is_root else 'warning')
+        return is_root
+
+    # ---------- Diag mode ----------
+
+    def enable_diag_mode(self, device=None):
+        """Enable Qualcomm Diag USB mode (requires root)."""
+        self.log("Enabling Diag mode...", 'info')
+
+        cmds = [
+            'setprop sys.usb.config diag,adb',
+            'setprop persist.sys.usb.config diag,adb',
+            'setprop sys.usb.state diag,adb',
+        ]
+        results = []
+
+        for cmd in cmds:
+            actual = f'su -c "{cmd}"'
+            self.log(f"-> Command: {actual}", 'info')
+            success, output = self.adb.shell(actual, device)
+            results.append(success)
+            if success:
+                self.log("OK", 'success')
+
+        if not any(results):
+            for cmd in cmds:
+                self.log(f"-> Command (non-root): {cmd}", 'info')
+                success, _ = self.adb.shell(cmd, device)
+                results.append(success)
+
+        state = (self.adb.get_prop('sys.usb.state', device) or '').strip()
+        if state:
+            self.log(f"USB state: {state}", 'info')
+
+        ok = any(results)
+        if ok:
+            self.log("Diag mode enabled. Verify a new Diag COM port appears in Device Manager.", 'success')
+        else:
+            self.log("Diag mode could not be enabled (root may be required).", 'error')
+        return ok
+
+    # ---------- Backup / restore partitions ----------
+
+    def backup_partitions(self, profile, device=None):
+        """Back up modemst1/modemst2/fsg/fsc/persist via dd (root) and pull to PC."""
+        self.log("=" * 60, 'info')
+        self.log("BACKUP PARTITIONS", 'info')
+        self.log("=" * 60, 'info')
+
+        is_root = self.check_root(device)
+        if not is_root:
+            self.log("Partition backup needs root. Skipping.", 'error')
+            return False
+
+        self.backup_dir.mkdir(exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        parts = profile.get('partitions', [])
+        success_count = 0
+
+        for part in parts:
+            remote = f"/data/local/tmp/{part}.img"
+            local = self.backup_dir / f"{part}_{stamp}.img"
+            block = self._block_path(part, device)
+
+            dd_cmd = f'su -c "dd if={block} of={remote} bs=4096"'
+            self.log(f"-> Command: {dd_cmd}", 'info')
+            ok, out = self.adb.shell(dd_cmd, device)
+
+            if ok:
+                pull_ok, _ = self.adb.execute(f'pull {remote} "{local}"', device=device)
+                if pull_ok and local.exists():
+                    success_count += 1
+                    self.log(f"OK: {local.name} saved", 'success')
+                else:
+                    self.log(f"Pull failed for {part}", 'error')
+                self.adb.shell(f'su -c "rm -f {remote}"', device)
+            else:
+                self.log(f"dd failed for {part}", 'warning')
+
+        self.log(f"Backup complete: {success_count}/{len(parts)} partitions",
+                 'success' if success_count else 'error')
+        return success_count > 0
+
+    def restore_partitions(self, profile, backup_dir=None, device=None):
+        """Restore backup partitions: via root+ADB when available, else via fastboot."""
+        self.log("=" * 60, 'info')
+        self.log("RESTORE PARTITIONS", 'info')
+        self.log("=" * 60, 'info')
+
+        folder = Path(backup_dir) if backup_dir else self.backup_dir
+        if not folder.exists():
+            self.log(f"Backup folder not found: {folder}", 'error')
+            return False
+
+        adb_devices = self.adb.get_devices()
+        in_adb = bool(adb_devices)
+        in_fastboot = bool(self.fastboot.get_devices())
+        if in_adb and device is None:
+            device = adb_devices[0]
+
+        success_count = 0
+        for part in profile.get('partitions', []):
+            candidates = sorted(folder.glob(f"{part}_*.img"))
+            if not candidates:
+                self.log(f"No backup file for {part}", 'warning')
+                continue
+            img = candidates[-1]
+
+            if in_adb and self.check_root(device):
+                remote = f"/data/local/tmp/{part}_restore.img"
+                block = self._block_path(part, device)
+                self.log(f"-> Command: adb push {img.name} {remote}", 'info')
+                push_ok, _ = self.adb.execute(f'push "{img}" {remote}', device=device)
+                if push_ok:
+                    dd_cmd = f'su -c "dd if={remote} of={block} bs=4096"'
+                    self.log(f"-> Command: {dd_cmd}", 'info')
+                    ok, _ = self.adb.shell(dd_cmd, device)
+                    self.adb.shell(f'su -c "rm -f {remote}"', device)
+                    if ok:
+                        success_count += 1
+                        self.log(f"OK: {part} restored", 'success')
+                        continue
+                self.log(f"ADB restore failed for {part}", 'warning')
+            elif in_fastboot:
+                self.log(f"-> Command: fastboot flash {part} {img.name}", 'info')
+                ok, _ = self.fastboot.flash(part, str(img))
+                if ok:
+                    success_count += 1
+                    self.log(f"OK: {part} flashed", 'success')
+                    continue
+            else:
+                self.log("Device must be in ADB (root) or fastboot mode to restore", 'error')
+                return False
+
+            self.log(f"Restore failed for {part}", 'error')
+
+        self.log(f"Restore complete: {success_count} partitions",
+                 'success' if success_count else 'error')
+        return success_count > 0
+
+    def erase_modemst(self):
+        """Reboot to fastboot and erase modemst1/modemst2 (resets IMEI cache)."""
+        self.log("Rebooting to fastboot...", 'info')
+        self.adb.reboot('bootloader')
+
+        for part in ['modemst1', 'modemst2']:
+            self.log(f"-> Command: fastboot erase {part}", 'info')
+            ok, _ = self.fastboot.erase(part)
+            if ok:
+                self.log(f"OK: {part} erased", 'success')
+            else:
+                self.log(f"Erase failed for {part}", 'warning')
+
+        self.log("Done. Next step: EDL + QCN write.", 'info')
+
+    # ---------- QCN / EDL ----------
+
+    def backup_qcn(self, device=None):
+        """Explains and attempts QCN backup via diag mode (QFIL / diag COM port)."""
+        self.log("=" * 60, 'info')
+        self.log("QCN BACKUP", 'info')
+        self.log("=" * 60, 'info')
+
+        qfil = self.find_qfil()
+        self.log("QCN backup requires Diag COM port + QFIL 'Backup QCN'", 'info')
+        self.log("1) Enable Diag mode (button above)", 'info')
+        self.log("2) Open QFIL -> Tools -> Backup QCN", 'info')
+        self.log("3) Save as <codename>_qcn_backup.qcn", 'info')
+        if qfil:
+            self.log(f"QFIL found: {qfil}", 'success')
+        else:
+            self.log("QFIL not found. Install Qualcomm QPST/QFIL for QCN operations.", 'warning')
+
+        profile_key, profile, codename, soc = self.detect_profile(device)
+        self.log(f"Partition-level backup fallback for {codename or 'device'}:", 'info')
+        return self.backup_partitions(profile or DEVICE_PROFILES['generic_qualcomm'], device)
+
+    def import_qcn_edl(self, qcn_path=None, device=None):
+        """Reboot the device into EDL 9008 and launch QFIL for QCN restore."""
+        self.log("=" * 60, 'info')
+        self.log("EDL 9008 + QCN IMPORT", 'info')
+        self.log("=" * 60, 'info')
+
+        if qcn_path:
+            p = Path(qcn_path)
+            if not p.exists():
+                self.log(f"QCN file not found: {qcn_path}", 'error')
+                return False
+            self.log(f"QCN file selected: {p.name}", 'success')
+
+        self.log("-> Command: adb reboot edl", 'info')
+        ok, out = self.adb.execute('reboot edl', device=device)
+        if not ok:
+            self.log("ADB EDL reboot failed, trying fastboot oem edl...", 'warning')
+            self.fastboot.execute('oem edl')
+
+        self.log("Device should now enumerate as Qualcomm HS-USB QDLoader 9008.", 'info')
+
+        qfil = self.find_qfil()
+        if qfil:
+            self.log(f"QFIL found: {qfil}", 'success')
+            try:
+                subprocess.Popen([qfil])
+                self.log("QFIL launched. Use it to import the QCN file.", 'success')
+            except Exception as e:
+                self.log(f"Could not launch QFIL: {e}", 'warning')
+        else:
+            self.log("QFIL not found. Install Qualcomm QPST/QFIL to import the QCN.", 'warning')
+
+        self.log("QFIL steps:", 'info')
+        self.log("  1) SelectFlatBuild -> prog_emmc_firehose_*.mbn (from firmware)", 'info')
+        self.log("  2) Tools -> Restore QCN -> choose QCN file", 'info')
+        self.log("  3) Apply -> wait -> unplug -> reboot to system", 'info')
+        self.log("After boot, verify: adb shell dumpsys iphonesubinfo | grep DeviceID", 'info')
+        return True
+
+    # ---------- Network / charging fixes ----------
+
+    def network_fix(self, device=None):
+        """Reset network stack: airplane mode toggle, APN/phone reset, mobile data."""
+        self.log("=" * 60, 'info')
+        self.log("NETWORK FIX", 'info')
+        self.log("=" * 60, 'info')
+
+        cmds = [
+            'svc data disable',
+            'svc wifi disable',
+            'settings put global airplane_mode_on 1',
+            'am broadcast -a android.intent.action.AIRPLANE_MODE --ez state true',
+            'pm clear com.android.phone',
+            'settings delete global preferred_network_mode',
+            'svc data enable',
+            'svc wifi enable',
+            'settings put global airplane_mode_on 0',
+            'am broadcast -a android.intent.action.AIRPLANE_MODE --ez state false',
+            'settings put global captive_portal_mode 1',
+            'cmd connectivity airplane-mode enable',
+            'cmd connectivity airplane-mode disable',
+        ]
+
+        ok_count = 0
+        for cmd in cmds:
+            self.log(f"-> Command: {cmd}", 'info')
+            ok, _ = self.adb.shell(cmd, device)
+            if ok:
+                ok_count += 1
+
+        self.log(f"Network fix executed: {ok_count}/{len(cmds)} commands",
+                 'success' if ok_count else 'error')
+        return ok_count > 0
+
+    def charging_fix(self, device=None):
+        """Reset battery stats / charge counters."""
+        self.log("=" * 60, 'info')
+        self.log("CHARGING FIX", 'info')
+        self.log("=" * 60, 'info')
+
+        cmds = [
+            'dumpsys batterystats --reset',
+            'cmd battery reset',
+            'rm -f /data/system/batterystats.bin',
+            'su -c "rm -f /data/system/batterystats.bin"',
+            'am broadcast -a android.intent.action.BATTERY_CHANGED',
+        ]
+
+        ok_count = 0
+        for cmd in cmds:
+            self.log(f"-> Command: {cmd}", 'info')
+            ok, _ = self.adb.shell(cmd, device)
+            if ok:
+                ok_count += 1
+
+        self.log("Charging fix executed. Full charge cycle recommended.",
+                 'success' if ok_count else 'warning')
+        return ok_count > 0
+
+    # ---------- One-click flow ----------
+
+    def one_click_repair(self, new_imei=None, expected_codename=None, qcn_path=None, device=None):
+        """Full one-click IMEI repair flow."""
+        self.log("=" * 60, 'info')
+        self.log("ONE-CLICK IMEI REPAIR", 'info')
+        self.log("=" * 60, 'info')
+
+        # 1) Verify
+        ok, msg = self.verify_device(expected_codename, device)
+        if not ok:
+            return False, msg
+
+        # 2) Validate IMEI if supplied
+        if new_imei:
+            valid, vmsg = self.validate_imei(new_imei)
+            self.log(f"IMEI validation: {vmsg}", 'success' if valid else 'error')
+            if not valid:
+                return False, vmsg
+
+        # 3) Profile
+        profile_key, profile, codename, soc = self.detect_profile(device)
+        self.log(f"Profile: {profile_key} - {profile.get('name')}", 'info')
+        self.log(f"SoC: {soc or profile.get('soc')}", 'info')
+
+        # 4) Root check
+        if not self.check_root(device):
+            return False, "Root required"
+
+        # 5) Backup
+        if not self.backup_partitions(profile, device):
+            return False, "Backup failed"
+
+        # 6) Diag
+        self.enable_diag_mode(device)
+
+        # 7) QCN backup / partition fallback
+        self.backup_qcn(device)
+
+        # 8) EDL + QCN write
+        self.import_qcn_edl(qcn_path, device)
+
+        return True, "Flow ready: backup done, EDL ready - import QCN with QFIL"
+
+
 class IMEIFRPToolApp:
     """Main application class - DFTPro style GUI"""
 
@@ -1009,6 +1488,7 @@ class IMEIFRPToolApp:
 
         self.adb = ADBHelper()
         self.fastboot = FastbootHelper()
+        self.repair_manager = RepairManager(self.adb, self.fastboot, lambda m, l: self.log(m, l, 'repair'))
 
         self.create_ui()
 
@@ -1092,6 +1572,7 @@ class IMEIFRPToolApp:
 
         self.create_imei_tab()
         self.create_frp_tab()
+        self.create_repair_tab()
         self.create_device_tab()
         self.create_log_tab()
 
@@ -1286,6 +1767,209 @@ class IMEIFRPToolApp:
         )
         self.frp_log_text.pack(fill=tk.BOTH, expand=True)
 
+    def create_repair_tab(self):
+        """IMEI Repair tab - one-click repair with diag/QCN/EDL tools."""
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="IMEI Repair")
+
+        left_panel = ttk.Frame(tab)
+        left_panel.pack(side=tk.LEFT, fill=tk.Y, padx=(10, 5), pady=10)
+
+        # Device profile panel
+        profile_frame = ttk.LabelFrame(left_panel, text="Device Profile", padding="10")
+        profile_frame.pack(fill=tk.X, pady=(0, 10))
+
+        self.repair_profile_labels = {}
+        for field in ['Codename', 'Profile', 'Chipset', 'SoC']:
+            row = tk.Frame(profile_frame, bg=COLORS['bg'])
+            row.pack(fill=tk.X, pady=1)
+            tk.Label(row, text=f"{field}:", font=("Segoe UI", 9), bg=COLORS['bg'],
+                     fg=COLORS['fg'], width=10, anchor='e').pack(side=tk.LEFT)
+            val = tk.Label(row, text="---", font=("Segoe UI", 9, "bold"), bg=COLORS['bg'],
+                           fg=COLORS['info'], anchor='w')
+            val.pack(side=tk.LEFT, padx=(5, 0))
+            self.repair_profile_labels[field] = val
+
+        ttk.Button(profile_frame, text="Detect / Verify Device",
+                   command=self.repair_detect).pack(fill=tk.X, pady=(6, 0))
+
+        # IMEI / QCN inputs
+        input_frame = ttk.LabelFrame(left_panel, text="Repair Input", padding="10")
+        input_frame.pack(fill=tk.X, pady=(0, 10))
+
+        self.repair_imei_var = tk.StringVar()
+        ttk.Entry(input_frame, textvariable=self.repair_imei_var,
+                  font=("Courier New", 11), width=22).pack(pady=(0, 4))
+        ttk.Button(input_frame, text="Use IMEI from IMEI Fix tab",
+                   command=self.repair_use_imei_tab).pack(fill=tk.X, pady=1)
+        ttk.Button(input_frame, text="Select QCN File...",
+                   command=self.repair_select_qcn).pack(fill=tk.X, pady=1)
+
+        # One-click
+        oneclick_frame = ttk.LabelFrame(left_panel, text="One-Click Repair", padding="10")
+        oneclick_frame.pack(fill=tk.X, pady=(0, 10))
+
+        tk.Button(oneclick_frame, text="ONE-CLICK IMEI REPAIR",
+                  command=self.repair_one_click,
+                  bg=COLORS['button_bg'], fg=COLORS['button_fg'],
+                  font=("Segoe UI", 11, "bold"), relief="flat",
+                  activebackground=COLORS['button_hover']).pack(fill=tk.X, pady=2)
+
+        # Tool buttons
+        tools_frame = ttk.LabelFrame(left_panel, text="Repair Tools", padding="10")
+        tools_frame.pack(fill=tk.X)
+
+        ttk.Button(tools_frame, text="Enable Diag Mode",
+                   command=self.repair_diag).pack(fill=tk.X, pady=1)
+        ttk.Button(tools_frame, text="Backup Partitions (modemst/persist)",
+                   command=self.repair_backup).pack(fill=tk.X, pady=1)
+        ttk.Button(tools_frame, text="Backup QCN / EFS",
+                   command=self.repair_qcn_backup).pack(fill=tk.X, pady=1)
+        ttk.Button(tools_frame, text="Restore From Backup (fastboot)",
+                   command=self.repair_restore).pack(fill=tk.X, pady=1)
+        ttk.Button(tools_frame, text="Erase modemst1/modemst2 (fastboot)",
+                   command=self.repair_erase_modemst).pack(fill=tk.X, pady=1)
+        ttk.Button(tools_frame, text="EDL 9008 + Import QCN (QFIL)",
+                   command=self.repair_qcn_import).pack(fill=tk.X, pady=1)
+        ttk.Button(tools_frame, text="Network Fix (APN/data/radio)",
+                   command=self.repair_network_fix).pack(fill=tk.X, pady=1)
+        ttk.Button(tools_frame, text="Charging Fix (battery stats)",
+                   command=self.repair_charging_fix).pack(fill=tk.X, pady=1)
+
+        # Right log
+        right_panel = ttk.Frame(tab)
+        right_panel.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=(5, 10), pady=10)
+
+        log_frame = ttk.LabelFrame(right_panel, text="Repair Log", padding="10")
+        log_frame.pack(fill=tk.BOTH, expand=True)
+
+        self.repair_log_text = scrolledtext.ScrolledText(
+            log_frame,
+            wrap=tk.WORD,
+            font=("Courier New", 10),
+            bg=COLORS['text_area_bg'],
+            fg=COLORS['text_area_fg'],
+            insertbackground=COLORS['text_area_fg']
+        )
+        self.repair_log_text.pack(fill=tk.BOTH, expand=True)
+
+    def repair_detect(self):
+        devices = self.adb.get_devices()
+        if not devices:
+            self.log("No device connected", 'error', 'repair')
+            messagebox.showerror("Error", "No device connected!")
+            return
+        device = devices[0]
+
+        profile_key, profile, codename, soc = self.repair_manager.detect_profile(device)
+        self.repair_profile_labels['Codename'].config(text=codename or '---')
+        self.repair_profile_labels['Profile'].config(text=profile.get('name', '---'))
+        self.repair_profile_labels['Chipset'].config(text=profile.get('chipset', '---'))
+        self.repair_profile_labels['SoC'].config(text=soc or profile.get('soc', '---'))
+        self.log(f"Detected: {codename} -> {profile_key} ({profile.get('name')})", 'success', 'repair')
+        self.log(f"IMEI method: {profile.get('imei_method')} | Notes: {profile.get('notes')}", 'info', 'repair')
+
+    def repair_use_imei_tab(self):
+        val = self.new_imei_var.get().strip()
+        if val:
+            self.repair_imei_var.set(val)
+            self.log(f"IMEI copied from IMEI Fix tab: {val}", 'info', 'repair')
+        else:
+            messagebox.showwarning("Warning", "IMEI Fix tab has no IMEI set")
+
+    def repair_select_qcn(self):
+        path = filedialog.askopenfilename(
+            title="Select QCN file",
+            filetypes=[("QCN files", "*.qcn"), ("All files", "*.*")]
+        )
+        if path:
+            self._qcn_path = path
+            self.log(f"QCN file selected: {path}", 'success', 'repair')
+
+    def _repair_device(self):
+        devices = self.adb.get_devices()
+        if not devices:
+            messagebox.showerror("Error", "No device connected!")
+            return None
+        return devices[0]
+
+    def repair_diag(self):
+        device = self._repair_device()
+        if not device:
+            return
+        ok = self.repair_manager.enable_diag_mode(device)
+        messagebox.showinfo("Diag Mode", "Diag mode enabled" if ok else "Diag mode failed (root required)")
+
+    def repair_backup(self):
+        device = self._repair_device()
+        if not device:
+            return
+        profile_key, profile, _, _ = self.repair_manager.detect_profile(device)
+        ok = self.repair_manager.backup_partitions(profile, device)
+        messagebox.showinfo("Backup", "Backup completed" if ok else "Backup failed (root required)")
+
+    def repair_qcn_backup(self):
+        device = self._repair_device()
+        if not device:
+            return
+        ok = self.repair_manager.backup_qcn(device)
+        messagebox.showinfo("QCN Backup", "Check the log for QFIL instructions" if ok else "QCN backup failed")
+
+    def repair_restore(self):
+        devices = self.adb.get_devices()
+        profile_key, profile, _, _ = self.repair_manager.detect_profile(devices[0] if devices else None)
+        ok = self.repair_manager.restore_partitions(profile, device=devices[0] if devices else None)
+        messagebox.showinfo("Restore", "Restore completed" if ok else "Restore failed")
+
+    def repair_erase_modemst(self):
+        if messagebox.askyesno("Confirm", "This will erase modemst1/modemst2. Continue?"):
+            self.repair_manager.erase_modemst()
+            messagebox.showinfo("Erase", "Done. Check the log.")
+
+    def repair_qcn_import(self):
+        qcn = getattr(self, '_qcn_path', None)
+        device = self._repair_device()
+        ok = self.repair_manager.import_qcn_edl(qcn, device)
+        messagebox.showinfo("EDL + QCN", "Device rebooting to EDL. Follow QFIL steps in the log." if ok else "Failed")
+
+    def repair_network_fix(self):
+        device = self._repair_device()
+        if not device:
+            return
+        ok = self.repair_manager.network_fix(device)
+        messagebox.showinfo("Network Fix", "Network fix applied" if ok else "Network fix failed")
+
+    def repair_charging_fix(self):
+        device = self._repair_device()
+        if not device:
+            return
+        ok = self.repair_manager.charging_fix(device)
+        messagebox.showinfo("Charging Fix", "Charging fix applied" if ok else "Charging fix failed")
+
+    def repair_one_click(self):
+        device = self._repair_device()
+        if not device:
+            return
+        new_imei = self.repair_imei_var.get().strip()
+        if new_imei:
+            valid, vmsg = self.repair_manager.validate_imei(new_imei)
+            if not valid:
+                messagebox.showerror("Invalid IMEI", vmsg)
+                return
+        profile_key, profile, codename, soc = self.repair_manager.detect_profile(device)
+        expected = codename if profile_key == 'tucana' else None
+        qcn = getattr(self, '_qcn_path', None)
+        ok, msg = self.repair_manager.one_click_repair(
+            new_imei=new_imei or None,
+            expected_codename=expected,
+            qcn_path=qcn,
+            device=device
+        )
+        if ok:
+            messagebox.showinfo("One-Click Repair", msg)
+        else:
+            messagebox.showerror("One-Click Repair", msg)
+
     def create_device_tab(self):
         tab = ttk.Frame(self.notebook)
         self.notebook.add(tab, text="Device Info")
@@ -1351,6 +2035,9 @@ class IMEIFRPToolApp:
         elif target == 'frp':
             self.frp_log_text.insert(tk.END, log_entry)
             self.frp_log_text.see(tk.END)
+        elif target == 'repair' and hasattr(self, 'repair_log_text'):
+            self.repair_log_text.insert(tk.END, log_entry)
+            self.repair_log_text.see(tk.END)
         else:
             self.log_text.insert(tk.END, log_entry)
             self.log_text.see(tk.END)
