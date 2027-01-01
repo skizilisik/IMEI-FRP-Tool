@@ -2,6 +2,55 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.2.0] - 2027-01-01
+
+### Language
+- **TR / EN language switch** in the footer; preference saved to `config.json`
+- Full Turkish translation of menus, tabs, cards, buttons and labels (`lang_tr.py`)
+- English remains the default; technical log output stays command-oriented
+
+### QCN Engine (built-in — no external QCN editor needed)
+- **OLE/QPST QCN parser** (`olefile`): reads `NV_ITEM_ARRAY`,
+  `NV_ITEM_ARRAY_SIM_1`, `NV_ITEM_ARRAY_SIM_2` streams and 136-byte NV550 records
+- **Byte-for-byte verified against the reference tool** (`msy.qcn_tarihsiz.exe`
+  "new generation option 1"): patched Tucana QCN outputs match the known-good
+  MD5 hashes `234297B5DD5F3CFD148E84DF498A12B7` and
+  `C5FE2F4E7738CDAEE8A332E2566AB866`
+- QCN Inspector shows every IMEI with its NV stream (main / SIM_1 / SIM_2) and offset
+- IMEI patcher writes the 128-byte NV550 payload and, for the verified Tucana
+  flow, blanks the main SIM1 record (`88 00 00 00` + zeros) so the IMEI is active
+  on physical SIM slot 2
+- **Single / Dual IMEI slot options**: target Both slots, SIM1 only (context 0 /
+  main array) or SIM2 only (context 1 / SIM_1 array); optional IMEI2 with
+  serial+1 checksum helper
+- Original QCN is never modified; a new patched copy is always created and re-scanned
+
+### Direct Diag NV IMEI Write (no QPST required for NV550)
+- New `DiagNV` class speaks the Qualcomm **HDLC + CRC-16/X-25** Diag protocol
+  directly over the Diag COM port (CRC known-answer `0x906E`, framing round-trip tested)
+- NV550 read/write packets match the documented bytes:
+  `4B 30 01/02 00 26 02 <context> <9-byte IMEI>`
+- Optional **SPC unlock** (`000000`) and read-back verification
+- Detects `0x42` security-mode refusal and explains OEM/modem NV write locks
+- Buttons: **Diag Read IMEI (NV550)** and **Direct Diag Write (no QPST)**
+
+### Tucana (Mi Note 10) Verified Flow
+- New Repair-tab card reproducing the exact local 14-step workflow:
+  temporary TWRP boot → Format Data → Magisk 25 root → Diag → QCN backup →
+  built-in QCN patch → Zero NV → Diag → QPST restore → IMEI verify
+- Auto-detects local assets under `D:\MiNote10` (TWRP image, Magisk zip, base QCN files)
+- **Zero NV** via root/TWRP `dd if=/dev/zero of=.../modemst1|modemst2|fsg|fsc`
+- **QPST COM automation** built in (32-bit PowerShell agent,
+  `QPSTAtmnServer.Application` BackupNV/RestoreNV) with QFIL/QPST manual fallback
+- Multi-configuration Diag enable (`diag,adb`, `diag,serial_smd,...`,
+  `diag,serial_cdev,...`) with Diag COM-port wait
+- Full 14-step in-app guide with warnings and acknowledgement gate
+
+### Research Notes (QPST/QFIL necessity)
+- A single IMEI NV550 change can be done over Diag without QPST on permissive firmware
+- Full QCN backup/restore and EDL/Sahara/Firehose remain Qualcomm-proprietary paths;
+  the app drives QPST when installed and otherwise guides QFIL/EDL
+
 ## [1.1.0] - 2027-01-01
 
 ### New Interface
