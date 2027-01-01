@@ -5,31 +5,31 @@ echo   IMEI Fix & FRP Unlock Tool v1.0
 echo ========================================
 echo.
 
-REM Python kontrolu
+REM Check Python
 python --version >nul 2>&1
 if errorlevel 1 (
-    echo [HATA] Python bulunamadi!
-    echo Python 3.8+ yuklemelisiniz.
+    echo [ERROR] Python not found!
+    echo Please install Python 3.8+.
     pause
     exit /b 1
 )
 
-echo [BILGI] Python bulundu...
+echo [INFO] Python found...
 echo.
 
-REM Bagimliiliklari kontrol et
-echo [BILGI] Bagimliiliklar kontrol ediliyor...
+REM Check dependencies
+echo [INFO] Checking dependencies...
 pip show pyserial >nul 2>&1
 if errorlevel 1 (
-    echo [UYARI] pyserial yuklu degil. Yukleniyor...
+    echo [WARNING] pyserial not installed. Installing...
     pip install pyserial
 )
 
 echo.
-echo [BILGI] Uygulama baslatiliyor...
+echo [INFO] Starting application...
 echo.
 
-REM Uygulamayi calistir
+REM Run application
 python "%~dp0imei_frp_tool.py"
 
 pause
