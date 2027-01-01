@@ -27,6 +27,29 @@ if getattr(sys, 'frozen', False):
 else:
     APP_DIR = Path(__file__).resolve().parent
 
+CONFIG_PATH = APP_DIR / 'config.json'
+
+
+def load_app_config():
+    try:
+        return json.loads(CONFIG_PATH.read_text(encoding='utf-8'))
+    except Exception:
+        return {}
+
+
+def save_app_config(cfg):
+    try:
+        CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding='utf-8')
+    except Exception:
+        pass
+
+
+def normalize_text(text):
+    import unicodedata
+    text = unicodedata.normalize('NFKD', str(text))
+    text = text.encode('ascii', 'ignore').decode('ascii')
+    return ' '.join(re.sub(r'[^a-z0-9]+', ' ', text.lower()).split())
+
 
 def split_cmdline(command):
     """Split a local command string into argv tokens.
@@ -58,6 +81,11 @@ try:
 except ImportError:
     print("tkinter is not installed")
     sys.exit(1)
+
+try:
+    from lang_tr import TR as TR_STRINGS
+except Exception:
+    TR_STRINGS = {}
 
 # Colors and styles (modern light card theme)
 COLORS = {
@@ -1465,6 +1493,526 @@ class FRPUnlocker:
         return success_count > 0, f"{success_count} methods passed"
 
 
+class QCNManager:
+    """Qualcomm QCN analysis & IMEI patching.
+
+    QPST QCN files are OLE compound documents containing streams named
+    NV_ITEM_ARRAY (main / physical SIM1), NV_ITEM_ARRAY_SIM_1 (physical SIM2
+    on the tucana workflow) and NV_ITEM_ARRAY_SIM_2. Each stream holds
+    136-byte NV records: 8-byte header (<size:u32, item:u32>) + 128-byte
+    payload. IMEI is NV item 550; its payload starts 08 + 8 BCD bytes.
+
+    The tucana-verified "new generation option 1" patch writes the IMEI into
+    the SIM_1 stream payload and blanks the main record (SIM1 = 0), so the
+    phone uses the IMEI on physical SIM slot 2. This implementation reproduces
+    the reference output byte-for-byte (verified MD5 against known files).
+    """
+
+    NV550 = 550
+    RECORD_SIZE = 136
+    PAYLOAD_SIZE = 128
+    REMOVED_RECORD = b"\x88\x00\x00\x00" + b"\x00" * 132
+
+    # ------------------------------------------------------------------
+    # Luhn / encoding helpers
+    # ------------------------------------------------------------------
+    @staticmethod
+    def luhn_ok(imei):
+        if not imei or len(imei) != 15 or not str(imei).isdigit():
+            return False
+        total = 0
+        for i, ch in enumerate(reversed(str(imei))):
+            d = int(ch)
+            if i % 2 == 1:
+                d *= 2
+                if d > 9:
+                    d -= 9
+            total += d
+        return total % 10 == 0
+
+    @staticmethod
+    def check_digit(base14):
+        total = 0
+        for i, ch in enumerate(reversed(base14)):
+            d = int(ch)
+            if i % 2 == 0:
+                d *= 2
+                if d > 9:
+                    d -= 9
+            total += d
+        return str((10 - total % 10) % 10)
+
+    @staticmethod
+    def companion_imei(imei1):
+        tac = str(imei1)[:8]
+        serial = (int(str(imei1)[8:14]) + 1) % 1000000
+        base = f"{tac}{serial:06d}"
+        return base + QCNManager.check_digit(base)
+
+    @staticmethod
+    def imei_to_bcd8(imei):
+        digits = str(imei)
+        out = bytearray()
+        out.append((int(digits[0]) << 4) | 0x0A)
+        for i in range(1, 15, 2):
+            left = int(digits[i])
+            right = int(digits[i + 1])
+            out.append((right << 4) | left)
+        return bytes(out)
+
+    @staticmethod
+    def bcd8_to_imei(b):
+        if not b or len(b) < 8 or (b[0] & 0x0F) != 0x0A:
+            return None
+        first = b[0] >> 4
+        if first > 9:
+            return None
+        digits = [str(first)]
+        for x in b[1:8]:
+            lo = x & 0x0F
+            hi = x >> 4
+            if lo > 9 or hi > 9:
+                return None
+            digits.append(str(lo))
+            digits.append(str(hi))
+        imei = "".join(digits)
+        return imei if len(imei) == 15 and QCNManager.luhn_ok(imei) else None
+
+    @staticmethod
+    def nv550_payload(imei):
+        data = bytes([0x08]) + QCNManager.imei_to_bcd8(imei)
+        return data + b"\x00" * (QCNManager.PAYLOAD_SIZE - len(data))
+
+    # Backwards-compatible 9-byte codec (used by tests / raw mode)
+    @staticmethod
+    def encode_qualcomm_imei(imei):
+        return bytes([0x08]) + QCNManager.imei_to_bcd8(imei)
+
+    @staticmethod
+    def decode_qualcomm_record(data, offset):
+        if offset + 9 > len(data):
+            return None
+        rec = data[offset:offset + 9]
+        if rec[0] != 0x08:
+            return None
+        return QCNManager.bcd8_to_imei(rec[1:9])
+
+    # ------------------------------------------------------------------
+    # OLE / stream aware analysis (matches QPST QCN layout)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _locate_raw(raw, stream_data, off):
+        rec = bytes(stream_data[off:off + QCNManager.RECORD_SIZE])
+        start = 0
+        while True:
+            i = raw.find(rec, start)
+            if i < 0:
+                break
+            return i
+        pay = rec[8:28]
+        start = 0
+        while True:
+            i = raw.find(pay, start)
+            if i < 0:
+                break
+            if i >= 8 and raw[i - 8:i - 6] == b"\x88\x00":
+                return i - 8
+            start = i + 1
+        return -1
+
+    @staticmethod
+    def analyze_ole(path):
+        import olefile
+        raw = Path(path).read_bytes()
+        if raw[:8] != bytes.fromhex("D0CF11E0A1B11AE1"):
+            return None  # not an OLE QCN -> caller uses raw scan
+        ole = olefile.OleFileIO(str(path))
+        records = []
+        try:
+            for entry in ole.listdir(streams=True, storages=False):
+                sname = "/".join(entry)
+                if "NV_ITEM_ARRAY" not in sname:
+                    continue
+                if sname.endswith("NV_ITEM_ARRAY"):
+                    stream = "main"
+                elif sname.endswith("NV_ITEM_ARRAY_SIM_1"):
+                    stream = "sim1"
+                elif sname.endswith("NV_ITEM_ARRAY_SIM_2"):
+                    stream = "sim2"
+                else:
+                    stream = "other"
+                data = ole.openstream(entry).read()
+                for off in range(0, len(data) - QCNManager.RECORD_SIZE + 1,
+                                 QCNManager.RECORD_SIZE):
+                    try:
+                        size, item = struct.unpack_from("<II", data, off)
+                    except Exception:
+                        continue
+                    if item != QCNManager.NV550:
+                        continue
+                    payload = data[off + 8:off + 8 + QCNManager.PAYLOAD_SIZE]
+                    if not payload or payload[0] != 0x08:
+                        continue
+                    imei = QCNManager.bcd8_to_imei(payload[1:9])
+                    if not imei:
+                        continue
+                    raw_pos = QCNManager._locate_raw(raw, data, off)
+                    if raw_pos < 0:
+                        continue
+                    records.append({
+                        "stream": stream,
+                        "rec_index": off // QCNManager.RECORD_SIZE,
+                        "offset": raw_pos,
+                        "raw_pos": raw_pos,
+                        "imei": imei,
+                        "encoding": "nv550_ole",
+                        "length": QCNManager.RECORD_SIZE,
+                        "payload": payload[:9].hex(" "),
+                    })
+        finally:
+            try:
+                ole.close()
+            except Exception:
+                pass
+
+        streams = {r["stream"] for r in records}
+        if streams == {"sim1"}:
+            layout, layout_text = "single_sim2", "Single IMEI · SIM2 array (SIM1 = 0)"
+        elif streams == {"main"}:
+            layout, layout_text = "single_sim1", "Single IMEI · SIM1 / main array"
+        elif {"main", "sim1"}.issubset(streams):
+            layout, layout_text = "dual", "Dual IMEI (main + SIM_1 arrays)"
+        elif "sim2" in streams:
+            layout, layout_text = "sim2_only", "IMEI only in SIM_2 array"
+        elif records:
+            layout, layout_text = "other", "Custom NV layout"
+        else:
+            layout, layout_text = "none", "No NV550 (IMEI) record found"
+        return {"records": records, "layout": layout, "layout_text": layout_text}
+
+    # ------------------------------------------------------------------
+    # Raw fallback scanner (non-OLE / generic binary)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def scan_raw(data):
+        records = []
+        limit = len(data) - 9
+        for i in range(limit + 1):
+            if data[i] == 0x08 and (data[i + 1] & 0x0F) == 0x0A:
+                imei = QCNManager.bcd8_to_imei(data[i + 1:i + 9])
+                if imei:
+                    records.append({"stream": "raw", "offset": i - 1,
+                                    "raw_pos": i - 1, "imei": imei,
+                                    "encoding": "nv550_raw", "length": 9})
+        for m in re.finditer(rb"(?<!\d)(\d{15})(?!\d)", data):
+            imei = m.group(1).decode("ascii")
+            if QCNManager.luhn_ok(imei):
+                records.append({"stream": "ascii", "offset": m.start(1),
+                                "raw_pos": m.start(1), "imei": imei,
+                                "encoding": "ascii", "length": 15})
+        seen, unique = set(), []
+        for r in records:
+            key = (r["offset"], r["encoding"])
+            if key not in seen:
+                seen.add(key)
+                unique.append(r)
+        return unique
+
+    @staticmethod
+    def scan(data):
+        """Compatibility wrapper: raw scan only (used by unit tests)."""
+        return QCNManager.scan_raw(data)
+
+    @staticmethod
+    def inspect_file(path):
+        p = Path(path)
+        data = p.read_bytes()
+        ole_info = None
+        try:
+            ole_info = QCNManager.analyze_ole(path)
+        except Exception:
+            ole_info = None
+        if ole_info and ole_info["records"]:
+            records = ole_info["records"]
+            layout, layout_text = ole_info["layout"], ole_info["layout_text"]
+        else:
+            records = QCNManager.scan_raw(data)
+            layout = "raw" if records else "none"
+            layout_text = ("Raw binary IMEI pattern(s)" if records
+                           else "No IMEI record found")
+        distinct = []
+        for r in sorted(records, key=lambda x: x["offset"]):
+            if r["imei"] not in distinct:
+                distinct.append(r["imei"])
+        return {
+            "path": str(p), "size": len(data),
+            "records": records, "distinct": distinct,
+            "layout": layout, "layout_text": layout_text,
+            "ole": bool(ole_info),
+        }
+
+    # ------------------------------------------------------------------
+    # Patching
+    # ------------------------------------------------------------------
+    @staticmethod
+    def create_patched_copy(src_path, dst_path, imei1, imei2=None, slots="sim2"):
+        """Create a patched QCN copy.
+
+        slots:
+          'sim2' (tucana verified default): IMEI -> SIM_1/SIM_2 array,
+                 main SIM1 record blanked (SIM1 = 0).
+          'sim1': IMEI -> main array only.
+          'both': main -> imei1, SIM_1 -> imei2 (or companion), no blanking.
+        """
+        if not QCNManager.luhn_ok(imei1):
+            raise ValueError("IMEI1 fails the Luhn check")
+        if imei2 and not QCNManager.luhn_ok(imei2):
+            raise ValueError("IMEI2 fails the Luhn check")
+
+        src = Path(src_path)
+        raw = bytearray(src.read_bytes())
+
+        ole_info = None
+        try:
+            ole_info = QCNManager.analyze_ole(src_path)
+        except Exception:
+            ole_info = None
+
+        changes = []
+
+        if ole_info and ole_info["records"]:
+            recs = ole_info["records"]
+            main_recs = [r for r in recs if r["stream"] == "main"]
+            sim1_recs = [r for r in recs if r["stream"] == "sim1"]
+            sim2_recs = [r for r in recs if r["stream"] == "sim2"]
+            sim_recs = sim1_recs or sim2_recs
+            payload1 = QCNManager.nv550_payload(imei1)
+            imei2_final = imei2 or QCNManager.companion_imei(imei1)
+            payload2 = QCNManager.nv550_payload(imei2_final)
+
+            def write_payload(rec, payload):
+                pos = rec["raw_pos"] + 8
+                raw[pos:pos + QCNManager.PAYLOAD_SIZE] = payload
+                changes.append({"offset": rec["raw_pos"], "old": rec["imei"],
+                                "new": payload[1:9].hex(" "),
+                                "encoding": "nv550_ole", "stream": rec["stream"]})
+
+            if slots == "sim1":
+                targets = main_recs or recs
+                for r in targets:
+                    write_payload(r, payload1)
+            elif slots == "both":
+                for r in main_recs:
+                    write_payload(r, payload1)
+                for r in sim_recs:
+                    write_payload(r, payload2)
+                if not main_recs:
+                    for r in recs:
+                        write_payload(r, payload1)
+            else:  # sim2 — tucana verified
+                if not sim_recs:
+                    raise ValueError(
+                        "This QCN has no SIM_1/SIM_2 NV array. Use 'sim1' target instead.")
+                for r in sim_recs:
+                    write_payload(r, payload1)
+                # Blank the main (physical SIM1) record exactly like msy.exe option 1
+                for r in main_recs:
+                    pos = r["raw_pos"]
+                    raw[pos:pos + QCNManager.RECORD_SIZE] = QCNManager.REMOVED_RECORD
+                    changes.append({"offset": pos, "old": r["imei"], "new": "REMOVED(SIM1=0)",
+                                    "encoding": "nv550_ole", "stream": "main"})
+        else:
+            # Raw fallback: patch 9/15-byte patterns in place
+            records = QCNManager.scan_raw(bytes(raw))
+            if not records:
+                raise ValueError("No IMEI records found in this QCN.")
+            distinct = []
+            for r in sorted(records, key=lambda x: x["offset"]):
+                if r["imei"] not in distinct:
+                    distinct.append(r["imei"])
+            target = imei1
+            for r in records:
+                if slots == "sim1" and r.get("stream") not in ("main", "raw", "ascii"):
+                    continue
+                if r["encoding"] == "nv550_raw":
+                    raw[r["offset"] + 1:r["offset"] + 9] = QCNManager.imei_to_bcd8(target)
+                elif r["encoding"] == "ascii":
+                    raw[r["offset"]:r["offset"] + 15] = target.encode("ascii")
+                changes.append({"offset": r["offset"], "old": r["imei"], "new": target,
+                                "encoding": r["encoding"], "stream": r.get("stream", "raw")})
+
+        if not changes:
+            raise ValueError("No records matched the selected slot.")
+
+        dst = Path(dst_path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(bytes(raw))
+
+        verify = QCNManager.inspect_file(dst)
+        return {
+            "dst": str(dst),
+            "changes": changes,
+            "verify_imeis": verify["distinct"],
+            "layout": verify["layout"],
+            "layout_text": verify["layout_text"],
+            "record_count": len(verify["records"]),
+        }
+
+    # Compatibility for older callers
+    @staticmethod
+    def patch_bytes(data, records, imei1, imei2=None, slots="sim2"):
+        raise NotImplementedError("Use create_patched_copy on a QCN file path.")
+
+
+class DiagNV:
+    """Direct Qualcomm Diag/QCDM NV550 access over a Diag COM port.
+
+    Speaks the same HDLC + CRC-16/X-25 protocol as QPST, so the small IMEI
+    NV read/write does NOT require QPST. Full QCN backup/restore still uses
+    QPST (see RepairManager.qpst_*).
+
+    Packet used (verified against public Qualcomm references):
+      4B 30 01/02 00 26 02 <ctx:16le> [9-byte IMEI]
+      4B = DIAG_SUBSYS_CMD_F, 30 = NV subsystem, 01 read / 02 write,
+      26 02 = NV item 550, ctx 0 = SIM1, 1 = SIM2.
+    """
+
+    SPC_F = 0x41
+    SUBSYS_F = 0x4B
+    NV_SUBSYS = 0x30
+    NV550 = 550
+    _CRC_TABLE = []
+
+    def __init__(self, port, baudrate=115200, timeout=1.2, log=None):
+        import serial
+        self.ser = serial.Serial(port, baudrate, timeout=timeout, write_timeout=3)
+        self._log = log or (lambda m, l='info': None)
+
+    def close(self):
+        try:
+            self.ser.close()
+        except Exception:
+            pass
+
+    @classmethod
+    def crc16(cls, data):
+        if not cls._CRC_TABLE:
+            table = []
+            for i in range(256):
+                crc = i
+                for _ in range(8):
+                    crc = (crc >> 1) ^ 0x8408 if crc & 1 else crc >> 1
+                table.append(crc)
+            cls._CRC_TABLE = table
+        crc = 0xFFFF
+        for b in data:
+            crc = cls._CRC_TABLE[(crc ^ b) & 0xFF] ^ (crc >> 8)
+        return crc ^ 0xFFFF
+
+    @classmethod
+    def frame(cls, payload):
+        crc = cls.crc16(payload)
+        raw = payload + bytes([crc & 0xFF, (crc >> 8) & 0xFF])
+        raw = raw.replace(b'\x7d', b'\x7d\x5d').replace(b'\x7e', b'\x7d\x5e')
+        return raw + b'\x7e'
+
+    @staticmethod
+    def unframe(frame):
+        if not frame or frame[-1:] != b'\x7e' or len(frame) < 4:
+            return None
+        body = frame[:-1]
+        body = body.replace(b'\x7d\x5e', b'\x7e').replace(b'\x7d\x5d', b'\x7d')
+        payload, crc_le = body[:-2], body[-2:]
+        expect = DiagNV.crc16(payload)
+        if crc_le != bytes([expect & 0xFF, (expect >> 8) & 0xFF]):
+            return None
+        return payload
+
+    def _read_frames(self, deadline=3.0):
+        frames, buf, end = [], b'', time.time() + deadline
+        while time.time() < end:
+            try:
+                chunk = self.ser.read(4096)
+            except Exception:
+                break
+            if chunk:
+                buf += chunk
+                while b'\x7e' in buf:
+                    raw_frame, buf = buf.split(b'\x7e', 1)
+                    payload = self.unframe(raw_frame + b'\x7e')
+                    if payload is not None:
+                        frames.append(payload)
+            else:
+                time.sleep(0.02)
+        return frames
+
+    def transaction(self, payload, match=None, timeout=3.0):
+        try:
+            self.ser.reset_input_buffer()
+        except Exception:
+            pass
+        wire = self.frame(payload)
+        self._log(f"DIAG TX: {wire.hex(' ')}", 'cmd')
+        try:
+            self.ser.write(wire)
+            self.ser.flush()
+        except Exception as e:
+            return None, [], f"write failed: {e}"
+        frames = self._read_frames(timeout)
+        for p in frames:
+            self._log(f"DIAG RX: {p.hex(' ')[:500]}", 'out')
+        if match:
+            for p in frames:
+                if p[:len(match)] == match:
+                    return p, frames, None
+        return (frames[0] if frames else None), frames, None
+
+    def unlock_spc(self, code='000000'):
+        payload = bytes([self.SPC_F]) + str(code).encode('ascii')
+        resp, _, _ = self.transaction(payload, match=bytes([self.SPC_F]), timeout=2.0)
+        ok = bool(resp and len(resp) > 1 and resp[1] == 1)
+        return ok, (resp.hex(' ') if resp else 'no response')
+
+    def read_imei(self, context=0):
+        payload = bytes([self.SUBSYS_F, self.NV_SUBSYS, 0x01, 0x00,
+                         self.NV550 & 0xFF, self.NV550 >> 8,
+                         context & 0xFF, (context >> 8) & 0xFF])
+        resp, frames, _ = self.transaction(payload, match=bytes([self.SUBSYS_F, self.NV_SUBSYS]))
+        candidates = ([resp] if resp else []) + frames
+        for f in candidates:
+            if not f:
+                continue
+            for i in range(len(f) - 9):
+                if f[i] == 0x08:
+                    imei = QCNManager.decode_qualcomm_record(f, i)
+                    if imei:
+                        return imei, f.hex(' ')
+        return None, (resp.hex(' ') if resp else 'no valid NV550 response')
+
+    def write_imei(self, imei, context=0, spc='000000', use_spc=True):
+        if not QCNManager.luhn_ok(imei):
+            return False, "IMEI fails Luhn"
+        if use_spc:
+            ok, raw = self.unlock_spc(spc)
+            self._log(f"SPC unlock ({spc}): {'OK' if ok else 'not accepted'} [{raw}]",
+                      'success' if ok else 'warning')
+        nine = QCNManager.encode_qualcomm_imei(imei)
+        payload = bytes([self.SUBSYS_F, self.NV_SUBSYS, 0x02, 0x00,
+                         self.NV550 & 0xFF, self.NV550 >> 8,
+                         context & 0xFF, (context >> 8) & 0xFF]) + nine
+        resp, frames, _ = self.transaction(payload, match=bytes([self.SUBSYS_F, self.NV_SUBSYS]),
+                                           timeout=4.0)
+        for f in frames:
+            if f and f[0] == 0x42:
+                return False, ("DIAG security-mode refusal (0x42): SPC/access level or "
+                               "NV write locked by OEM/modem")
+        time.sleep(0.4)
+        readback, raw = self.read_imei(context)
+        if readback == imei:
+            return True, f"Write verified by NV550 readback: {readback}"
+        return False, f"Not confirmed. Readback={readback}; response={(resp.hex(' ') if resp else 'none')}"
+
+
 class RepairManager:
     """One-click IMEI repair manager - DFTPro style"""
 
@@ -1580,39 +2128,48 @@ class RepairManager:
     # ---------- Diag mode ----------
 
     def enable_diag_mode(self, device=None):
-        """Enable Qualcomm Diag USB mode (requires root)."""
+        """Enable Qualcomm Diag USB mode (requires root), trying known configs."""
         self.log("Enabling Diag mode...", 'info')
 
-        cmds = [
-            'setprop sys.usb.config diag,adb',
-            'setprop persist.sys.usb.config diag,adb',
-            'setprop sys.usb.state diag,adb',
+        configs = [
+            'diag,adb',
+            'diag,serial_smd,rmnet_bam,adb',
+            'diag,serial_cdev,rmnet,dpl,qdss,adb',
         ]
-        results = []
-
-        for cmd in cmds:
+        ok = False
+        for conf in configs:
+            cmd = f'setprop sys.usb.config {conf}'
             actual = f'su -c "{cmd}"'
             self.log(f"-> Command: {actual}", 'info')
-            success, output = self.adb.shell(actual, device)
-            results.append(success)
+            success, output = self.adb.shell(actual, device, timeout=20)
+            if not success:
+                self.log(f"-> Command (shell): {cmd}", 'info')
+                success, output = self.adb.shell(cmd, device, timeout=20)
             if success:
-                self.log("OK", 'success')
+                ok = True
+                self.log(f"USB config accepted: {conf}", 'success')
+            # wait briefly for a Diag COM port
+            for _ in range(6):
+                time.sleep(1.2)
+                if self.detect_diag_com_ports():
+                    port = self.detect_diag_com_ports()[0]
+                    self.log(f"Diag COM port ready: {port}", 'success')
+                    self.log("Do NOT tap the phone's USB mode popup / file transfer.", 'warning')
+                    return True
 
-        if not any(results):
-            for cmd in cmds:
-                self.log(f"-> Command (non-root): {cmd}", 'info')
-                success, _ = self.adb.shell(cmd, device)
-                results.append(success)
-
+        # Persist fallback
+        self.adb.shell('su -c "setprop persist.sys.usb.config diag,adb"', device)
         state = (self.adb.get_prop('sys.usb.state', device) or '').strip()
         if state:
             self.log(f"USB state: {state}", 'info')
-
-        ok = any(results)
+        ports = self.detect_diag_com_ports()
+        if ports:
+            self.log(f"Diag COM port ready: {ports[0]}", 'success')
+            return True
         if ok:
-            self.log("Diag mode enabled. Verify a new Diag COM port appears in Device Manager.", 'success')
+            self.log("Diag property set but no COM port appeared; check Qualcomm driver.", 'warning')
         else:
-            self.log("Diag mode could not be enabled (root may be required).", 'error')
+            self.log("Diag mode could not be enabled (root / firmware restriction).", 'error')
         return ok
 
     # ---------- Backup / restore partitions ----------
@@ -1855,6 +2412,173 @@ class RepairManager:
                  'success' if ok_count else 'warning')
         return ok_count > 0
 
+    # ---------- Tucana proven flow: NV zero + QPST automation ----------
+
+    TUCANA_ROOTS = [r"D:\MiNote10", r"D:\MiNote10\Xiaomi Mi Note 10 (Tucana)"]
+
+    @staticmethod
+    def find_tucana_assets():
+        """Locate TWRP / Magisk / QCN bases from the local Tucana folder."""
+        import glob
+        assets = {'root': None, 'twrp': None, 'magisk': None,
+                  'qcns': [], 'patched_qcns': []}
+        for root in RepairManager.TUCANA_ROOTS:
+            if Path(root).exists():
+                assets['root'] = root
+                break
+        if not assets['root']:
+            return assets
+        root = Path(assets['root'])
+        for pat in ('**/twrp*tucana*.img', '**/twrp-*tucana*.img'):
+            hits = sorted(root.glob(pat))
+            if hits:
+                assets['twrp'] = str(hits[0])
+                break
+        for pat in ('**/Magisk*.zip', '**/magisk*.zip'):
+            hits = sorted(root.glob(pat))
+            if hits:
+                assets['magisk'] = str(hits[0])
+                break
+        for q in root.rglob('*.qcn'):
+            name = q.name.lower()
+            if 'patchli' in name or 'patched' in name:
+                assets['patched_qcns'].append(str(q))
+            else:
+                assets['qcns'].append(str(q))
+        # de-dup, keep order
+        assets['qcns'] = list(dict.fromkeys(assets['qcns']))
+        assets['patched_qcns'] = list(dict.fromkeys(assets['patched_qcns']))
+        return assets
+
+    def zero_nv(self, device=None, parts=('modemst1', 'modemst2', 'fsg', 'fsc')):
+        """Zero radio/NV partitions (the proven Tucana pre-restore step).
+
+        Works from a TWRP root shell directly, or from a rooted Android shell
+        via su. This is destructive for radio calibration; a backup must exist.
+        """
+        self.log("=" * 60, 'info')
+        self.log("ZERO NV PARTITIONS (modemst/fsg/fsc)", 'warning')
+        self.log("=" * 60, 'info')
+        done = 0
+        for part in parts:
+            block = self._block_path(part, device)
+            # TWRP adbd is root; try direct dd first, then su
+            direct = f'dd if=/dev/zero of={block}'
+            self.log(f"-> Command: {direct}", 'info')
+            ok, out = self.adb.shell(direct, device, timeout=120)
+            if not ok:
+                su_cmd = f'su -c "{direct}"'
+                self.log(f"-> Command: {su_cmd}", 'info')
+                ok, out = self.adb.shell(su_cmd, device, timeout=120)
+            if ok:
+                done += 1
+                self.log(f"OK: {part} zeroed", 'success')
+            else:
+                self.log(f"Failed to zero {part}: {(out or '').strip()[:160]}", 'error')
+        self.adb.shell('sync', device)
+        self.log(f"NV zero complete: {done}/{len(parts)} partitions",
+                 'success' if done else 'error')
+        return done > 0
+
+    QPST_AGENT = r'''
+param([string]$Action = "ports", [string]$Port = "", [string]$Path = "")
+$ErrorActionPreference = "Continue"
+function Emit([string]$k, [string]$v) { [Console]::Out.WriteLine($k + "|" + $v); [Console]::Out.Flush() }
+try {
+  $app = New-Object -ComObject QPSTAtmnServer.Application
+  Emit "VERSION" ("" + $app.AppVersion)
+  if ($Action -eq "ports") {
+    $cl = $app.GetCOMPortList()
+    for ($i=0; $i -lt $cl.PortCount; $i++) { Emit "PORT" ("" + $cl.PortName($i)) }
+    Emit "RESULT" "OK"
+  } else {
+    if ([string]::IsNullOrEmpty($Port)) { Emit "RESULT" "FAIL"; Emit "MESSAGE" "No COM port" }
+    else {
+      try { $app.AddPort($Port, "IMEITool") } catch {}
+      $portObj = $null
+      try { $pl = $app.GetPortList(); for ($i=0; $i -lt $pl.PhoneCount; $i++) { if (("" + $pl.PortName($i)) -eq $Port) { $portObj = $app.GetPort($Port) } } } catch {}
+      if ($null -eq $portObj) { try { $portObj = $app.GetPort($Port) } catch {} }
+      if ($null -eq $portObj) { Emit "RESULT" "FAIL"; Emit "MESSAGE" "Port unavailable in QPST" }
+      else {
+        $status = -1; try { $status = [int]$portObj.PhoneStatus } catch {}
+        if ($status -ne 5) { Emit "RESULT" "FAIL"; Emit "MESSAGE" ("Phone not ready status=" + $status) }
+        else {
+          $sd = $portObj.SoftwareDownload
+          if ($Action -eq "backup") { $sd.BackupNV($Path, "000000") }
+          else { $sd.RestoreNV($Path, "000000", 0) }
+          $msg = ""; try { $msg = "" + $sd.GetErrorMessage() } catch {}
+          if ([string]::IsNullOrWhiteSpace($msg)) { Emit "RESULT" "OK"; Emit "MESSAGE" "Completed" }
+          else { Emit "RESULT" "FAIL"; Emit "MESSAGE" ($msg -replace "[\r\n]+", " ") }
+        }
+      }
+    }
+  }
+} catch { Emit "RESULT" "FAIL"; Emit "MESSAGE" ("" + $_.Exception.Message -replace "[\r\n]+", " ") }
+finally { try { if ($app) { $app.Quit() } } catch {} }
+'''
+
+    def qpst_run_agent(self, action, port='', path='', timeout=420):
+        """Drive QPST via its 32-bit COM automation agent (backup/restore)."""
+        import tempfile
+        ps1 = Path(tempfile.gettempdir()) / "imei_tool_qpst_agent.ps1"
+        ps1.write_text(self.QPST_AGENT, encoding="utf-8")
+        ps32 = r"C:\Windows\SysWOW64\WindowsPowerShell\v1.0\powershell.exe"
+        exe = ps32 if Path(ps32).exists() else "powershell.exe"
+        cmd = [exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1),
+               "-Action", action, "-Port", port or "", "-Path", path or ""]
+        self.log(f"-> QPST agent: {action} port={port or 'auto'} file={Path(path).name if path else '-'}", 'cmd')
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True,
+                                    encoding="utf-8", errors="replace", timeout=timeout,
+                                    creationflags=0x08000000)
+            text = (result.stdout or "") + "\n" + (result.stderr or "")
+        except subprocess.TimeoutExpired:
+            return {'ok': False, 'message': 'QPST automation timed out', 'ports': []}
+        out = {'ok': False, 'message': '', 'ports': []}
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("PORT|"):
+                out['ports'].append(line.split("|", 1)[1])
+            elif line.startswith("RESULT|"):
+                out['result'] = line.split("|", 1)[1].strip().upper()
+            elif line.startswith("MESSAGE|"):
+                out['message'] = line.split("|", 1)[1]
+            elif line.startswith("VERSION|"):
+                out['version'] = line.split("|", 1)[1]
+        out['ok'] = out.get('result') == 'OK'
+        self.log(f"QPST: {out.get('message') or out.get('result')}",
+                 'success' if out['ok'] else 'error')
+        return out
+
+    def detect_diag_com_ports(self):
+        ports = []
+        try:
+            import serial.tools.list_ports
+            for p in serial.tools.list_ports.comports():
+                desc = (p.description or '') + ' ' + (p.hwid or '')
+                if 'Diag' in desc or 'Diagnostic' in desc or 'QDLoader' in desc:
+                    ports.append(p.device)
+        except Exception:
+            pass
+        return ports
+
+    def qpst_restore(self, qcn_path, port=''):
+        if not port:
+            ports = self.detect_diag_com_ports()
+            port = ports[0] if ports else ''
+        if not port:
+            self.log("No Diag COM port found for QPST restore.", 'error')
+            return {'ok': False, 'message': 'No Diag port'}
+        return self.qpst_run_agent('restore', port, qcn_path)
+
+    def qpst_backup(self, out_path, port=''):
+        if not port:
+            ports = self.detect_diag_com_ports()
+            port = ports[0] if ports else ''
+        if not port:
+            return {'ok': False, 'message': 'No Diag port'}
+        return self.qpst_run_agent('backup', port, out_path)
+
     # ---------- One-click flow ----------
 
     def one_click_repair(self, new_imei=None, expected_codename=None, qcn_path=None, device=None):
@@ -1903,9 +2627,44 @@ class RepairManager:
 class IMEIFRPToolApp:
     """Modern card-based GUI with mode guidance and safety gates."""
 
-    APP_VERSION = "v1.1.0"
+    APP_VERSION = "v1.2.0"
 
     GUIDES = {
+        'tucana_flow': {
+            'title': 'Tucana (Mi Note 10) Verified 14-Step Flow',
+            'icon': '⭐',
+            'badge': 'Android 11 · Unlocked bootloader · TWRP + Magisk · Diag + QCN',
+            'intro': ('Exact verified workflow from the Tucana reference folder. The app edits the '
+                      'QCN itself (same engine as the msy.qcn tool), zeroes NV, enables Diag and '
+                      'drives QPST. The SIM is tested in physical slot 2.'),
+            'steps': [
+                '0. Charge the phone; install Qualcomm USB drivers and platform-tools (adb/fastboot).',
+                '1. Fastboot mode:  fastboot boot twrp-3.6.2_9-0-tucana.img   (temporary TWRP boot).',
+                '2. TWRP → Wipe → Format Data → type yes (this erases user data).',
+                '3. Reboot to System, finish first setup, enable Developer options → USB debugging.',
+                '4. Reboot fastboot and boot TWRP again (step 1).',
+                '5. Copy Magisk-v25.0.zip to storage; TWRP → Install → flash it → Reboot System.',
+                '6. Open Magisk, finish its setup; verify root with "su -c id" (uid=0).',
+                '7. Enable Diag: adb shell → su → setprop sys.usb.config diag,adb '
+                '(do NOT tap the phone USB popup / file transfer).',
+                '8. Confirm the Qualcomm Diag COM port in Device Manager.',
+                '9. Back up QCN with QPST Backup (or this app) plus partitions modemst1/2, fsg, fsc, persist.',
+                '10. In this app: choose the base QCN, enter the new IMEI, click "1 · Create Patched QCN". '
+                'The engine writes IMEI into the SIM_1 array and blanks the main SIM1 record (SIM1=0, active on SIM2).',
+                '11. Boot TWRP and zero: dd if=/dev/zero of=/dev/block/bootdevice/by-name/modemst1 '
+                '(repeat modemst2, fsg, fsc), or use "2 · Zero NV". Then reboot.',
+                '12. Re-enable Diag (step 7); use "4 · QPST Restore QCN" (QPST Software Download → Restore).',
+                '13. Reboot, put the SIM in slot 2, verify with *#06# or "5 · Verify IMEI". Network returns.',
+                '14. Optional: reflash stock ROM to remove root and receive OTA updates.',
+            ],
+            'warn': [
+                ('error', 'Format Data and Zero NV erase data/radio calibration — back up first.'),
+                ('warning', 'Use only your own tucana QCN backup or the provided tucana bases.'),
+                ('info', 'Direct Diag NV write (no QPST) may be access-denied on MIUI; the QCN + QPST route is verified.'),
+            ],
+            'ack': 'I have QCN + partition backups and accept the data-loss steps (Format Data / Zero NV).',
+            'auto': None,
+        },
         'imei_repair': {
             'title': 'Guided IMEI Repair',
             'icon': '📱',
@@ -1985,12 +2744,14 @@ class IMEIFRPToolApp:
             'badge': 'Required mode: EDL 9008 + QFIL + device QCN',
             'intro': 'EDL (Emergency Download) is the deepest Qualcomm mode. QFIL restores a QCN and the firehose loader.',
             'steps': [
-                '1. Select your device-matching .qcn file in the Repair Input card (optional but recommended).',
-                '2. Continue: the tool runs "adb reboot edl" (or fastboot oem edl).',
+                '1. In the Repair Input card click "Select QCN File", then "Inspect QCN & Edit IMEI".',
+                '   The tool shows the IMEI(s) inside the QCN; enter the new IMEI and create a patched COPY.',
+                '   The patched copy is selected automatically (the original QCN is never modified).',
+                '2. Continue here: the tool runs "adb reboot edl" (or fastboot oem edl).',
                 '3. Device Manager must show "Qualcomm HS-USB QDLoader 9008".',
                 '4. In QFIL choose Flat Build and the correct prog_emmc_firehose_*.mbn from your firmware.',
-                '5. Tools → Restore QCN → select your QCN → Apply. Wait for completion.',
-                '6. Reboot the phone, then read the IMEI to verify.',
+                '5. Tools → Restore QCN → select the (patched) QCN copy → Apply. Wait for completion.',
+                '6. Reboot the phone, then use "✔ Verify IMEI" (or Settings → About phone) to confirm.',
             ],
             'warn': [
                 ('error', 'A wrong QCN or firehose file can hard-brick the device. Use only files for this exact model.'),
@@ -2225,6 +2986,11 @@ class IMEIFRPToolApp:
         setup_modern_style(root)
         root.protocol("WM_DELETE_WINDOW", self.on_closing)
 
+        self.config_data = load_app_config()
+        self.lang = self.config_data.get('lang', 'en')
+        self.lang_var = tk.StringVar(value=self.lang)
+        self._en_title = root.title()
+
         self.adb = ADBHelper()
         self.fastboot = FastbootHelper()
         self.repair_manager = RepairManager(
@@ -2238,11 +3004,13 @@ class IMEIFRPToolApp:
         self._log_lock = threading.Lock()
         self._log_queue = queue.Queue()
         self.logs = {}
+        self._tab_en = {}
         self.device_info_labels = {}
         self.frp_status_labels = {}
         self.repair_profile_labels = {}
 
         self.create_ui()
+        self.apply_language()
         self.root.after(120, self._drain_logs)
         threading.Thread(target=self._monitor_loop, daemon=True).start()
 
@@ -2332,6 +3100,14 @@ class IMEIFRPToolApp:
                       "Changing IMEI may be illegal in your country.",
                  bg=COLORS['bg'], fg=COLORS['muted'],
                  font=("Segoe UI", 8)).pack(side=tk.LEFT)
+        lang_box = tk.Frame(footer, bg=COLORS['bg'])
+        lang_box.pack(side=tk.RIGHT, padx=(0, 12))
+        tk.Label(lang_box, text="Language:", bg=COLORS['bg'],
+                 fg=COLORS['muted'], font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT, padx=(0, 4))
+        for code, label in [('en', 'EN'), ('tr', 'TR')]:
+            ttk.Radiobutton(lang_box, text=label, value=code,
+                            variable=self.lang_var,
+                            command=self.set_language).pack(side=tk.LEFT, padx=2)
         tk.Label(footer, text=self.APP_VERSION, bg=COLORS['bg'],
                  fg=COLORS['muted'], font=("Segoe UI", 8, "bold")).pack(side=tk.RIGHT)
 
@@ -2662,6 +3438,59 @@ class IMEIFRPToolApp:
         outer.grid(row=0, column=0, sticky='nsew', padx=(12, 6), pady=12)
         bind_column_wheel(outer, canvas)
 
+        # ---- Tucana verified quick flow ----
+        tc, tb = self._card(left, "Tucana / Mi Note 10 · Verified", "⭐")
+        tc.pack(fill=tk.X, pady=(0, 10))
+        self.tucana_assets = RepairManager.find_tucana_assets()
+        a = self.tucana_assets
+        tk.Label(tb, text=(f"TWRP: {'found' if a['twrp'] else 'not found'}   "
+                           f"Magisk: {'found' if a['magisk'] else 'not found'}   "
+                           f"QCN bases: {len(a['qcns'])}"),
+                 bg=COLORS['card'], fg=COLORS['muted'],
+                 font=("Consolas", 8), anchor='w', justify=tk.LEFT).pack(fill=tk.X)
+        tk.Label(tb, text="Base QCN (auto-detected from D:\\MiNote10 or browse):",
+                 bg=COLORS['card'], fg=COLORS['muted'],
+                 font=("Segoe UI", 8, "bold")).pack(anchor='w', pady=(6, 2))
+        self.tucana_base_var = tk.StringVar(
+            value=a['qcns'][0] if a['qcns'] else (a['patched_qcns'][0] if a['patched_qcns'] else ''))
+        base_row = tk.Frame(tb, bg=COLORS['card'])
+        base_row.pack(fill=tk.X)
+        ttk.Combobox(base_row, textvariable=self.tucana_base_var,
+                     values=a['qcns'] + a['patched_qcns']).pack(
+            side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Button(base_row, text="…", width=3, style='Small.TButton',
+                   command=self.tucana_browse_base).pack(side=tk.LEFT, padx=(4, 0))
+        ttk.Button(tb, text="1 · Create Patched QCN  (msy.exe equivalent)",
+                   style='Success.TButton',
+                   command=self.tucana_patch_qcn).pack(fill=tk.X, pady=(8, 4))
+        row_t = tk.Frame(tb, bg=COLORS['card'])
+        row_t.pack(fill=tk.X)
+        ttk.Button(row_t, text="2 · Zero NV (TWRP)", style='Danger.TButton',
+                   command=self.tucana_zero_nv).pack(
+            side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 3))
+        ttk.Button(row_t, text="3 · Enable Diag",
+                   command=self.repair_diag).pack(
+            side=tk.LEFT, expand=True, fill=tk.X, padx=(3, 0))
+        row_t2 = tk.Frame(tb, bg=COLORS['card'])
+        row_t2.pack(fill=tk.X, pady=(4, 0))
+        ttk.Button(row_t2, text="4 · QPST Restore QCN", style='Primary.TButton',
+                   command=self.tucana_qpst_restore).pack(
+            side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 3))
+        ttk.Button(row_t2, text="5 · Verify IMEI",
+                   command=self.repair_verify_imei).pack(
+            side=tk.LEFT, expand=True, fill=tk.X, padx=(3, 0))
+        row_t3 = tk.Frame(tb, bg=COLORS['card'])
+        row_t3.pack(fill=tk.X, pady=(4, 0))
+        ttk.Button(row_t3, text="📡 Diag Read IMEI (NV550)",
+                   command=self.tucana_diag_read).pack(
+            side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 3))
+        ttk.Button(row_t3, text="✍ Direct Diag Write (no QPST)", style='Primary.TButton',
+                   command=self.tucana_diag_write).pack(
+            side=tk.LEFT, expand=True, fill=tk.X, padx=(3, 0))
+        ttk.Button(tb, text="📖  Full 14-Step Verified Guide",
+                   command=lambda: self.open_guide_async('tucana_flow')
+                   ).pack(fill=tk.X, pady=(6, 0))
+
         c1, b1 = self._card(left, "Device Profile", "📟")
         c1.pack(fill=tk.X, pady=(0, 10))
         for field in ['Codename', 'Profile', 'Chipset', 'SoC']:
@@ -2686,6 +3515,47 @@ class IMEIFRPToolApp:
                   font=("Consolas", 11)).pack(fill=tk.X, pady=(0, 6))
         ttk.Button(b2, text="⇩  Use IMEI from IMEI Fix tab",
                    command=self.repair_use_imei_tab).pack(fill=tk.X, pady=2)
+
+        # Single / Dual IMEI + target slot
+        slot_box = tk.Frame(b2, bg=COLORS['card_alt'],
+                            highlightbackground=COLORS['border'], highlightthickness=1)
+        slot_box.pack(fill=tk.X, pady=(8, 4))
+        tk.Label(slot_box, text="IMEI SLOT CONFIGURATION",
+                 bg=COLORS['card_alt'], fg=COLORS['muted'],
+                 font=("Segoe UI", 7, "bold")).pack(anchor='w', padx=8, pady=(6, 2))
+        count_row = tk.Frame(slot_box, bg=COLORS['card_alt'])
+        count_row.pack(fill=tk.X, padx=8)
+        self.imei_count_var = tk.StringVar(value="dual")
+        ttk.Radiobutton(count_row, text="Single IMEI", value="single",
+                        variable=self.imei_count_var,
+                        command=self._toggle_imei2).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Radiobutton(count_row, text="Dual IMEI (SIM1 + SIM2)", value="dual",
+                        variable=self.imei_count_var,
+                        command=self._toggle_imei2).pack(side=tk.LEFT)
+
+        self.imei2_row = tk.Frame(slot_box, bg=COLORS['card_alt'])
+        self.imei2_row.pack(fill=tk.X, padx=8, pady=(6, 2))
+        tk.Label(self.imei2_row, text="IMEI2:", bg=COLORS['card_alt'],
+                 fg=COLORS['muted'], font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT)
+        self.repair_imei2_var = tk.StringVar()
+        ttk.Entry(self.imei2_row, textvariable=self.repair_imei2_var,
+                  font=("Consolas", 10)).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+        ttk.Button(self.imei2_row, text="+1", style='Small.TButton', width=3,
+                   command=self._autofill_imei2).pack(side=tk.LEFT)
+
+        target_row = tk.Frame(slot_box, bg=COLORS['card_alt'])
+        target_row.pack(fill=tk.X, padx=8, pady=(4, 8))
+        tk.Label(target_row, text="Write target:", bg=COLORS['card_alt'],
+                 fg=COLORS['muted'], font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT)
+        self.imei_target_var = tk.StringVar(value="both")
+        ttk.Combobox(target_row, textvariable=self.imei_target_var,
+                     values=["both", "slot1", "slot2"], state="readonly",
+                     width=18).pack(side=tk.LEFT, padx=6)
+        tk.Label(target_row, text="slot2 = IMEI2 only",
+                 bg=COLORS['card_alt'], fg=COLORS['muted'],
+                 font=("Segoe UI", 7)).pack(side=tk.LEFT)
+        self._toggle_imei2()
+
         self.qcn_label = tk.Label(b2, text="No QCN file selected",
                                   bg=COLORS['card'], fg=COLORS['muted'],
                                   font=("Segoe UI", 8), wraplength=320,
@@ -2693,6 +3563,9 @@ class IMEIFRPToolApp:
         self.qcn_label.pack(fill=tk.X, pady=(6, 2))
         ttk.Button(b2, text="📄  Select QCN File…",
                    command=self.repair_select_qcn).pack(fill=tk.X, pady=2)
+        ttk.Button(b2, text="🔍  Inspect QCN & Edit IMEI",
+                   style='Primary.TButton',
+                   command=self.repair_inspect_qcn).pack(fill=tk.X, pady=(6, 2))
 
         c3, b3 = self._card(left, "One-Click Flow", "🚀")
         c3.pack(fill=tk.X, pady=(0, 10))
@@ -2711,6 +3584,7 @@ class IMEIFRPToolApp:
             ("⚡ EDL + QCN", self.repair_qcn_import, 'primary'),
             ("📶 Network Fix", self.repair_network_fix, None),
             ("🔋 Charging Fix", self.repair_charging_fix, None),
+            ("✔ Verify IMEI", self.repair_verify_imei, 'primary'),
         ]
         grid = tk.Frame(b4, bg=COLORS['card'])
         grid.pack(fill=tk.X)
@@ -2793,6 +3667,72 @@ class IMEIFRPToolApp:
         tab.rowconfigure(0, weight=1)
         card, _ = self._make_log_card(tab, 'all', "📜  Full Activity Log")
         card.grid(row=0, column=0, sticky='nsew', padx=12, pady=12)
+
+    # ==================================================================
+    # Language / i18n
+    # ==================================================================
+    def tr_text(self, text):
+        if not text or self.lang != 'tr':
+            return text
+        try:
+            return TR_STRINGS.get(normalize_text(text), text)
+        except Exception:
+            return text
+
+    def set_language(self, lang=None):
+        chosen = lang or self.lang_var.get()
+        self.lang = chosen if chosen in ('tr', 'en') else 'en'
+        self.lang_var.set(self.lang)
+        self.config_data['lang'] = self.lang
+        save_app_config(self.config_data)
+        self.apply_language(self.root)
+        self.log(f"Language set to {self.lang.upper()}", 'info')
+
+    def apply_language(self, root=None):
+        root = root or self.root
+
+        def walk(w):
+            try:
+                if 'text' in w.keys():
+                    cur = w.cget('text')
+                    if cur:
+                        if not hasattr(w, '_en_text'):
+                            w._en_text = cur
+                        if self.lang == 'tr':
+                            new = self.tr_text(w._en_text)
+                        else:
+                            new = w._en_text
+                        if new != cur:
+                            w.configure(text=new)
+            except Exception:
+                pass
+            for child in w.winfo_children():
+                walk(child)
+
+        try:
+            walk(root)
+        except Exception:
+            pass
+
+        # Notebook tab labels
+        try:
+            nb = self.notebook
+            for i, tab_id in enumerate(nb.tabs()):
+                if tab_id not in self._tab_en:
+                    self._tab_en[tab_id] = nb.tab(tab_id, 'text')
+                en = self._tab_en[tab_id]
+                nb.tab(tab_id, text=self.tr_text(en) if self.lang == 'tr' else en)
+        except Exception:
+            pass
+
+        # Window title
+        try:
+            title = "IMEI Fix & FRP Unlock Tool " + self.APP_VERSION
+            if self.lang == 'tr':
+                title = "IMEI Onarım & FRP Kaldırma Aracı " + self.APP_VERSION
+            self.root.title(title)
+        except Exception:
+            pass
 
     # ==================================================================
     # Logging (thread safe)
@@ -3615,6 +4555,27 @@ class IMEIFRPToolApp:
         else:
             messagebox.showwarning("No IMEI", "Generate or enter an IMEI in the IMEI Fix tab first.")
 
+    def _toggle_imei2(self):
+        if not hasattr(self, 'imei2_row'):
+            return
+        if self.imei_count_var.get() == 'dual':
+            self.imei2_row.pack(fill=tk.X, padx=8, pady=(6, 2))
+        else:
+            self.imei2_row.pack_forget()
+
+    def _autofill_imei2(self):
+        v = self.repair_imei_var.get().strip()
+        if QCNManager.luhn_ok(v):
+            self.repair_imei2_var.set(QCNManager.companion_imei(v))
+        else:
+            messagebox.showwarning("IMEI2", "Enter a valid 15-digit IMEI1 first.")
+
+    def _slot_code(self):
+        """Map UI target selection to QCN patch slot code."""
+        target = getattr(self, 'imei_target_var', None)
+        val = target.get() if target else 'both'
+        return {'slot1': 'sim1', 'slot2': 'sim2'}.get(val, 'both')
+
     def repair_select_qcn(self):
         path = filedialog.askopenfilename(
             title="Select QCN file",
@@ -3623,6 +4584,229 @@ class IMEIFRPToolApp:
             self._qcn_path = path
             self.qcn_label.config(text="📄 " + path, fg=COLORS['success'])
             self.log(f"QCN selected: {path}", 'success', 'repair')
+
+    def repair_inspect_qcn(self):
+        path = self._qcn_path
+        if not path:
+            path = filedialog.askopenfilename(
+                title="Select QCN file",
+                filetypes=[("QCN files", "*.qcn"), ("All files", "*.*")])
+            if not path:
+                return
+            self._qcn_path = path
+            self.qcn_label.config(text="📄 " + path, fg=COLORS['success'])
+
+        qcn_path = path
+
+        def task():
+            try:
+                report = QCNManager.inspect_file(qcn_path)
+            except Exception as e:
+                self.log(f"QCN inspect failed: {e}", 'error', 'repair')
+                self._ui(messagebox.showerror, "QCN Error", str(e))
+                return False, "inspect failed"
+            self.log(f"QCN scanned: {report['size']} bytes, "
+                     f"{len(report['records'])} IMEI record(s), "
+                     f"{len(report['distinct'])} distinct IMEI(s)",
+                     'success' if report['records'] else 'warning', 'repair')
+            for imei in report['distinct']:
+                self.log(f"QCN IMEI found: {imei}", 'success', 'repair')
+            self._ui(self._show_qcn_editor, qcn_path, report)
+            return True, "inspected"
+
+        self.run_task("Inspecting QCN", task)
+
+    def _show_qcn_editor(self, qcn_path, report):
+        dlg = tk.Toplevel(self.root)
+        dlg.title("QCN IMEI Editor")
+        dlg.configure(bg=COLORS['bg'])
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.geometry("680x640")
+
+        # Header
+        head = tk.Frame(dlg, bg=COLORS['card'],
+                        highlightbackground=COLORS['border'], highlightthickness=1)
+        head.pack(fill=tk.X, padx=12, pady=(12, 8))
+        tk.Label(head, text="🗄️", bg=COLORS['accent_soft'], fg=COLORS['accent'],
+                 font=("Segoe UI", 18), width=2).pack(side=tk.LEFT, padx=12, pady=10)
+        hb = tk.Frame(head, bg=COLORS['card'])
+        hb.pack(side=tk.LEFT, fill=tk.X, expand=True, pady=8)
+        tk.Label(hb, text="QCN IMEI Inspector & Patcher", bg=COLORS['card'],
+                 fg=COLORS['header_fg'], font=("Segoe UI", 13, "bold")).pack(anchor='w')
+        tk.Label(hb, text=f"{Path(qcn_path).name}  ·  {report['size']:,} bytes",
+                 bg=COLORS['card'], fg=COLORS['muted'],
+                 font=("Consolas", 8)).pack(anchor='w')
+
+        # Report
+        rep_card = tk.Frame(dlg, bg=COLORS['card'],
+                            highlightbackground=COLORS['border'], highlightthickness=1)
+        rep_card.pack(fill=tk.BOTH, expand=True, padx=12)
+        rep = scrolledtext.ScrolledText(
+            rep_card, wrap=tk.WORD, font=("Consolas", 9), height=10,
+            bg=COLORS['text_area_bg'], fg=COLORS['text_area_fg'],
+            relief='flat', borderwidth=0)
+        rep.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
+        rep.insert(tk.END, "DETECTED IMEI RECORDS\n", 'h')
+        rep.tag_config('h', font=("Segoe UI", 10, "bold"), foreground=COLORS['header_fg'])
+        if report['records']:
+            for i, r in enumerate(report['records'], 1):
+                rep.insert(tk.END,
+                           f"  {i:2}. {r['imei']}   [{r.get('stream', r['encoding'])}]   "
+                           f"offset 0x{r['offset']:X}\n")
+            rep.insert(tk.END, f"\nDistinct IMEI(s): {', '.join(report['distinct'])}\n")
+        else:
+            rep.insert(tk.END,
+                       "  No NV550/ASCII IMEI pattern found.\n"
+                       "  This QCN may be compressed, encrypted, or from a different platform.\n")
+        rep.insert(tk.END,
+                   "\nNOTE: The original QCN is never modified. A patched COPY is created.\n")
+        rep.configure(state=tk.DISABLED)
+
+        # Inputs
+        form = tk.Frame(dlg, bg=COLORS['card'],
+                        highlightbackground=COLORS['border'], highlightthickness=1)
+        form.pack(fill=tk.X, padx=12, pady=8)
+
+        tk.Label(form, text="New IMEI — SIM1 (15 digits, Luhn valid)",
+                 bg=COLORS['card'], fg=COLORS['muted'],
+                 font=("Segoe UI", 8, "bold")).grid(row=0, column=0, sticky='w', padx=10, pady=(10, 2))
+        imei1_var = tk.StringVar(value=self.repair_imei_var.get().strip()
+                                 or (report['distinct'][0] if report['distinct'] else ''))
+        e1 = ttk.Entry(form, textvariable=imei1_var, font=("Consolas", 12), width=22)
+        e1.grid(row=1, column=0, sticky='w', padx=10, pady=(0, 8))
+
+        tk.Label(form, text="New IMEI — SIM2 (optional, dual-SIM)",
+                 bg=COLORS['card'], fg=COLORS['muted'],
+                 font=("Segoe UI", 8, "bold")).grid(row=0, column=1, sticky='w', padx=10, pady=(10, 2))
+        imei2_var = tk.StringVar()
+        if len(report['distinct']) > 1:
+            try:
+                imei2_var.set(QCNManager.companion_imei(imei1_var.get().strip()))
+            except Exception:
+                pass
+        e2 = ttk.Entry(form, textvariable=imei2_var, font=("Consolas", 12), width=22)
+        e2.grid(row=1, column=1, sticky='w', padx=10, pady=(0, 8))
+
+        def fill_companion():
+            v = imei1_var.get().strip()
+            if QCNManager.luhn_ok(v):
+                imei2_var.set(QCNManager.companion_imei(v))
+        ttk.Button(form, text="Auto SIM2 = serial+1", style='Small.TButton',
+                   command=fill_companion).grid(row=1, column=2, padx=8)
+
+        tk.Label(form, text="Patch target:", bg=COLORS['card'],
+                 fg=COLORS['muted'], font=("Segoe UI", 8, "bold")
+                 ).grid(row=2, column=0, sticky='w', padx=10, pady=(2, 10))
+        slot_var = tk.StringVar(value=self.imei_target_var.get()
+                                if hasattr(self, 'imei_target_var') else 'both')
+        slot_combo = ttk.Combobox(form, textvariable=slot_var, state="readonly",
+                                  values=["both", "slot1", "slot2"], width=18)
+        slot_combo.grid(row=2, column=1, sticky='w', pady=(2, 10))
+        tk.Label(form, text="slot2 = only the second IMEI record (some models repair IMEI2 only)",
+                 bg=COLORS['card'], fg=COLORS['muted'], font=("Segoe UI", 7)
+                 ).grid(row=2, column=2, sticky='w', padx=8)
+
+        warn = tk.Label(dlg,
+                        text="⚠ On newer Qualcomm firmware the IMEI can be signature-protected; "
+                             "a patched QCN may be rejected or not change the IMEI. Keep the original "
+                             "QCN and modemst backups. Writing is done in EDL 9008 via QFIL "
+                             "(Tools → Restore QCN).",
+                        bg=COLORS['warning_soft'], fg=COLORS['warning'],
+                        font=("Segoe UI", 8), wraplength=640, justify=tk.LEFT, anchor='w')
+        warn.pack(fill=tk.X, padx=12)
+
+        btns = tk.Frame(dlg, bg=COLORS['bg'])
+        btns.pack(fill=tk.X, padx=12, pady=12)
+        ttk.Button(btns, text="Cancel", command=dlg.destroy).pack(side=tk.LEFT)
+
+        def do_patch():
+            i1 = imei1_var.get().strip()
+            i2 = imei2_var.get().strip() or None
+            if not QCNManager.luhn_ok(i1):
+                messagebox.showerror("Invalid IMEI", "SIM1 IMEI must be 15 digits and pass Luhn.", parent=dlg)
+                return
+            if i2 and not QCNManager.luhn_ok(i2):
+                messagebox.showerror("Invalid IMEI", "SIM2 IMEI fails Luhn check.", parent=dlg)
+                return
+            if not report['records']:
+                messagebox.showerror("No records", "This QCN has no patchable IMEI record.", parent=dlg)
+                return
+
+            slots = {'slot1': 'sim1', 'slot2': 'sim2'}.get(slot_var.get(), 'both')
+            src = Path(qcn_path)
+            suffix_imei = i1 if slots != '2' else (i2 or i1)
+            dst = src.with_name(f"{src.stem}_patched_{slots}_{suffix_imei}.qcn")
+
+            def patch_task():
+                try:
+                    result = QCNManager.create_patched_copy(
+                        src, dst, i1, i2, slots=slots)
+                except Exception as e:
+                    self.log(f"QCN patch failed: {e}", 'error', 'repair')
+                    self._ui(messagebox.showerror, "Patch failed", str(e))
+                    return False, "patch failed"
+
+                self._qcn_path = result['dst']
+                self.repair_imei_var.set(i1)
+
+                def apply_ui():
+                    self.qcn_label.config(text="📄 " + result['dst'], fg=COLORS['success'])
+                self.root.after(0, apply_ui)
+
+                self.log(f"Patched QCN created: {result['dst']}", 'success', 'repair')
+                self.log(f"Changed {len(result['changes'])} record(s); "
+                         f"post-patch IMEIs: {', '.join(result['verify_imeis'])}",
+                         'success', 'repair')
+                for ch in result['changes'][:20]:
+                    self.log(f"  0x{ch['offset']:X} {ch['old']} -> {ch['new']} "
+                             f"({ch['encoding']})", 'info', 'repair')
+                self._ui(messagebox.showinfo, "Patched QCN Ready",
+                         f"Patched copy:\n{result['dst']}\n\n"
+                         f"{len(result['changes'])} IMEI record(s) updated.\n\n"
+                         "NEXT: Click '⚡ EDL + QCN' in the Repair tab, put the phone in "
+                         "EDL 9008, then in QFIL use Tools → Restore QCN and select this "
+                         "patched file. After reboot, click '✔ Verify IMEI'.")
+                self.root.after(0, dlg.destroy)
+                return True, "patched"
+
+            self.run_task("Patching QCN", patch_task)
+
+        ttk.Button(btns, text="✏ Create Patched Copy & Use It",
+                   style='Success.TButton', command=do_patch).pack(side=tk.RIGHT)
+
+    def repair_verify_imei(self):
+        target = self.repair_imei_var.get().strip()
+
+        def task():
+            devices = self.adb.get_devices()
+            if not devices:
+                self._ui(messagebox.showerror, "No Device",
+                         "Connect and boot the phone after the QCN restore.")
+                return False, "no device"
+            current = self.adb.get_imei(devices[0])
+            if not current:
+                self.log("IMEI read blocked on this firmware (Android 10+). "
+                         "Check in Settings → About phone or via QFIL/QCN read.",
+                         'warning', 'repair')
+                self._ui(messagebox.showwarning, "Verify IMEI",
+                         "ADB cannot read IMEI on this firmware.\n"
+                         "Check Settings → About phone → IMEI, or read QCN again.")
+                return False, "imei hidden"
+            self.log(f"Phone IMEI: {current} | Target: {target or '(not set)'}",
+                     'success' if current == target else 'info', 'repair')
+            if target and current == target:
+                self._ui(messagebox.showinfo, "IMEI Verified",
+                         f"IMEI matches the target:\n{current}")
+            elif target:
+                self._ui(messagebox.showwarning, "IMEI Mismatch",
+                         f"Phone:  {current}\nTarget: {target}\n\n"
+                         "The QCN write may not have applied (protected NV / wrong slot).")
+            else:
+                self._ui(messagebox.showinfo, "IMEI Read", current)
+            return True, current
+
+        self.run_task("Verifying IMEI", task)
 
     def _profile_for_env(self, env):
         if env['adb']:
@@ -3784,6 +4968,171 @@ class IMEIFRPToolApp:
 
         self.run_task("One-click IMEI repair",
                       lambda: self.guided_flow('imei_repair', action))
+
+    # ==================================================================
+    # Tucana verified-flow handlers + direct Diag NV
+    # ==================================================================
+    def tucana_browse_base(self):
+        path = filedialog.askopenfilename(
+            title="Select base QCN",
+            filetypes=[("QCN files", "*.qcn"), ("All files", "*.*")])
+        if path:
+            self.tucana_base_var.set(path)
+
+    def tucana_patch_qcn(self):
+        base = self.tucana_base_var.get().strip() or self._qcn_path
+        if not base or not Path(base).exists():
+            messagebox.showerror("QCN", "Select a valid base QCN file first.")
+            return
+        imei = self.repair_imei_var.get().strip()
+        if not QCNManager.luhn_ok(imei):
+            messagebox.showerror("IMEI", "Enter a valid 15-digit target IMEI in Repair Input.")
+            return
+        imei2 = self.repair_imei2_var.get().strip() or None
+        slot = self._slot_code()
+        if slot == 'both':
+            slot = 'sim2'  # Tucana verified workflow: IMEI -> SIM2 array, SIM1 blanked
+
+        out_dir = Path(r"D:\MiNote10\Hazir_QCN")
+        if not out_dir.exists():
+            out_dir = self.repair_manager.backup_dir
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out = out_dir / f"Tucana_{imei}_{Path(base).stem}_patched.qcn"
+
+        def task():
+            try:
+                res = QCNManager.create_patched_copy(base, out, imei, imei2, slots=slot)
+            except Exception as e:
+                self.log(f"QCN patch error: {e}", 'error', 'repair')
+                self._ui(messagebox.showerror, "QCN Patch", str(e))
+                return False, str(e)
+            self._qcn_path = res['dst']
+            self.root.after(0, lambda: self.qcn_label.config(
+                text="📄 " + res['dst'], fg=COLORS['success']))
+            import hashlib
+            md5 = hashlib.md5(Path(res['dst']).read_bytes()).hexdigest().upper()
+            self.log(f"Patched QCN: {res['dst']}", 'success', 'repair')
+            self.log(f"Layout: {res['layout_text']} | records changed: {len(res['changes'])} "
+                     f"| verify IMEIs: {res['verify_imeis']} | MD5: {md5}", 'success', 'repair')
+            self._ui(messagebox.showinfo, "Patched QCN Ready",
+                     f"{res['layout_text']}\n\n{res['dst']}\n\nMD5: {md5}\n\n"
+                     "Next: Zero NV (TWRP) -> Enable Diag -> QPST Restore.")
+            return True, res['dst']
+        self.run_task("Patching QCN (msy.exe engine)", task)
+
+    def tucana_zero_nv(self):
+        if not messagebox.askyesno(
+                "Zero NV partitions",
+                "This writes ZEROS to modemst1, modemst2, fsg and fsc.\n\n"
+                "A partition/QCN backup MUST exist. Continue?"):
+            return
+
+        def task():
+            devices = self.adb.get_devices()
+            if not devices:
+                self._ui(messagebox.showerror, "No Device",
+                         "Connect in Android+root or TWRP recovery (adb shell root).")
+                return False, "no device"
+            ok = self.repair_manager.zero_nv(devices[0])
+            if ok:
+                self._ui(messagebox.showwarning, "NV Zeroed",
+                         "NV partitions zeroed.\nNow reboot, enable Diag, then QPST Restore.")
+            else:
+                self._ui(messagebox.showerror, "Zero NV",
+                         "Failed. Boot TWRP (fastboot boot twrp.img) and retry.")
+            return ok, "zero_nv"
+        self.run_task("Zeroing NV", task)
+
+    def tucana_qpst_restore(self):
+        qcn = self._qcn_path
+        if not qcn or not Path(qcn).exists():
+            messagebox.showerror("QPST Restore", "Create/select the patched QCN first.")
+            return
+        if not messagebox.askyesno(
+                "QPST Restore",
+                "Phone must be in Diag mode and QPST installed.\n"
+                "The app will drive QPST via its COM agent.\n\nRestore now?"):
+            return
+
+        def task():
+            res = self.repair_manager.qpst_restore(qcn)
+            if res.get('ok'):
+                self._ui(messagebox.showinfo, "QPST Restore",
+                         "QCN restore completed. Reboot the phone and Verify IMEI.")
+            else:
+                self.log("QPST COM restore unavailable; open QPST Software Download -> Restore.",
+                         'warning', 'repair')
+                self._ui(messagebox.showwarning, "QPST Restore",
+                         "Automatic QPST agent failed:\n" + res.get('message', '') +
+                         "\n\nUse QPST Software Download -> Restore QCN manually.")
+            return res.get('ok', False), "qpst"
+        self.run_task("QPST Restore", task)
+
+    def tucana_diag_read(self):
+        def task():
+            ports = self.repair_manager.detect_diag_com_ports()
+            if not ports:
+                self._ui(messagebox.showerror, "Diag",
+                         "No Diag COM port. Enable Diag mode first (root).")
+                return False, "no diag"
+            port = ports[0]
+            self.log(f"Opening Diag port {port} for direct NV550 read...", 'info', 'repair')
+            diag = DiagNV(port, log=lambda m, l='info': self.log(m, l, 'repair'))
+            try:
+                for ctx, name in [(0, 'SIM1/main'), (1, 'SIM2')]:
+                    imei, raw = diag.read_imei(ctx)
+                    self.log(f"NV550 {name} (context {ctx}): {imei or 'not readable'}",
+                             'success' if imei else 'warning', 'repair')
+                return True, "read"
+            finally:
+                diag.close()
+        self.run_task("Diag NV550 Read", task)
+
+    def tucana_diag_write(self):
+        imei1 = self.repair_imei_var.get().strip()
+        imei2 = self.repair_imei2_var.get().strip() or None
+        slot = self._slot_code()
+        if not QCNManager.luhn_ok(imei1):
+            messagebox.showerror("IMEI", "Enter a valid 15-digit IMEI1.")
+            return
+        if slot == 'sim2' and not messagebox.askyesno(
+                "Direct Diag IMEI Write",
+                "This writes NV550 directly over the Diag port (no QPST).\n\n"
+                "On many Xiaomi devices NV write is ACCESS-DENIED unless modemst1/2 "
+                "are zeroed first, and newer RSA-protected firmware may block it.\n\n"
+                "A backup must exist. Continue?"):
+            return
+
+        def task():
+            ports = self.repair_manager.detect_diag_com_ports()
+            if not ports:
+                self._ui(messagebox.showerror, "Diag", "Enable Diag mode first.")
+                return False, "no diag"
+            diag = DiagNV(ports[0], log=lambda m, l='info': self.log(m, l, 'repair'))
+            try:
+                jobs = []
+                if slot == 'sim1':
+                    jobs = [(0, imei1)]
+                elif slot == 'sim2':
+                    jobs = [(1, imei1)]
+                else:
+                    jobs = [(0, imei1), (1, imei2 or QCNManager.companion_imei(imei1))]
+                all_ok = True
+                for ctx, imei in jobs:
+                    self.log(f"Writing NV550 context {ctx} -> {imei}", 'info', 'repair')
+                    ok, msg = diag.write_imei(imei, context=ctx)
+                    self.log(msg, 'success' if ok else 'error', 'repair')
+                    all_ok = all_ok and ok
+                if all_ok:
+                    self._ui(messagebox.showinfo, "Diag Write",
+                             "IMEI written and read back. Reboot and check *#06#.")
+                else:
+                    self._ui(messagebox.showwarning, "Diag Write",
+                             "Write not confirmed (likely locked). Use the QCN + QPST route.")
+                return all_ok, "diag write"
+            finally:
+                diag.close()
+        self.run_task("Direct Diag IMEI Write", task)
 
     # ==================================================================
     def device_reboot(self, mode):
