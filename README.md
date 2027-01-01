@@ -1,181 +1,146 @@
-# ğŸ”§ IMEI Fix & FRP Unlock Tool
+# IMEI Fix & FRP Unlock Tool
 
-DFTPro ve Chimera tarzÄ±nda profesyonel IMEI fix ve FRP kÄ±rma aracÄ±.
+Professional IMEI fix and FRP unlock tool in the style of DFTPro and Chimera.
 
 ![Version](https://img.shields.io/badge/version-1.0.0-blue)
 ![Python](https://img.shields.io/badge/python-3.8+-green)
 ![Platform](https://img.shields.io/badge/platform-Windows-red)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
-## âœ¨ Ã–zellikler
+## Features
 
-### ğŸ“± Cihaz YÃ¶netimi
-- âœ… ADB, Fastboot ve EDL modu desteÄŸi
-- âœ… Otomatik cihaz algÄ±lama
-- âœ… GerÃ§ek zamanlÄ± cihaz bilgileri
+### Device Management
+- ADB, Fastboot and EDL mode support
+- Automatic device detection
+- Real-time device information
 
-### ğŸ”¢ IMEI Fix
-- âœ… **Samsung**: EFS/NVRM Ã¼zerinden IMEI onarma
-- âœ… **Xiaomi**: Persistent partition IMEI dÃ¼zeltme
-- âœ… **MediaTek**: NVRM offset dÃ¼zenleme
-- âœ… **Rastgele IMEI OluÅŸturma**: Luhn algoritmasÄ± ile geÃ§erli IMEI
+### IMEI Fix
+- **Samsung**: 5 methods (persist.prop, EFS partition, NVRM, Knox, Fastboot)
+- **Xiaomi**: 5 methods (persist, Mi System, NVRM, Modem, Fastboot)
+- **MediaTek**: NVRM offset support (0x6000, 0x6010)
+- **Random IMEI Generation**: Valid IMEI with Luhn algorithm
 
-### ğŸ”“ FRP KÄ±rma
-- âœ… **Samsung FRP**: Knox ve persist.prop yÃ¶ntemleri
-- âœ… **Xiaomi FRP**: Mi Account kilidi aÃ§ma
-- âœ… **Genel FRP**: Google account temizleme
+### FRP Bypass
+- **Samsung**: 6 methods (persist FRP, Knox, Accounts, GMS, Wizard, Fastboot)
+- **Xiaomi**: 5 methods (Mi Account, Mi Cloud, Google, Wizard, Fastboot)
+- **Generic**: 5 methods (GMS, Accounts, Wizard, FRP Props, Sensors)
 
-### ğŸ’¾ NVRM DÃ¼zenleme
-- âœ… NVRM okuma/yazma
-- âœ… Yedek alma/geri yÃ¼kleme
-- âœ… Offset dÃ¼zenleme
+### Supported Brands
+- Samsung, Xiaomi, Huawei, Oppo, Vivo, Realme, OnePlus, LG, Sony, Motorola
 
-### ğŸ—‘ï¸ Bloatware KaldÄ±rma
-- âœ… YÃ¼klÃ¼ paketleri listeleme
-- âœ… Sistem uygulamalarÄ±nÄ± kaldÄ±rma
-- âœ… YaygÄ±n bloatware paketleri
+### Logging
+- Every command is logged
+- UTF-8 encoding support
+- Log files saved to `imei_frp_tool.log`
 
-## ğŸ“¸ Ekran GÃ¶rÃ¼ntÃ¼leri
+## Requirements
 
-![App Screenshot](https://via.placeholder.com/800x600/1e1e1e/00ff88?text=IMEI+Fix+%26+FRP+Tool)
-
-## ğŸ“‹ Gereksinimler
-
-- Python 3.8 veya Ã¼zeri
+- Python 3.8 or higher
 - ADB Platform Tools
-- (Ä°steÄŸe baÄŸlÄ±) QPST Tools (Qualcomm cihazlar iÃ§in)
+- (Optional) QPST Tools for Qualcomm devices
 
-## ğŸš€ Kurulum
+## Installation
 
-### 1. Projeyi Ä°ndirin
+### 1. Download the Project
 
 ```bash
 git clone https://github.com/skizilisik/IMEI-FRP-Tool.git
 cd IMEI-FRP-Tool
 ```
 
-### 2. BaÄŸÄ±mlÄ±lÄ±klarÄ± YÃ¼kleyin
+### 2. Install Dependencies
 
 ```bash
 pip install -r requirements.txt
 ```
 
-### 3. ADB Kurulumu
+### 3. ADB Setup
 
-ADB'yi indirin ve kurun:
+Download and install ADB:
 - [Android Platform Tools](https://developer.android.com/studio/releases/platform-tools)
-- Kurulum sonrasÄ± `adb devices` komutunun Ã§alÄ±ÅŸtÄ±ÄŸÄ±ndan emin olun
+- Make sure `adb devices` works after installation
 
-### 4. ProgramÄ± Ã‡alÄ±ÅŸtÄ±rÄ±n
+### 4. Run the Program
 
-**Windows:**
-```bash
-run.bat
+**Option 1: EXE (Recommended)**
+```
+IMEI-FRP-Tool-Pro.exe
 ```
 
-**veya**
-
+**Option 2: Python**
 ```bash
 python imei_frp_tool.py
 ```
 
-## ğŸ“– KullanÄ±m
+**Option 3: Windows Batch**
+```bash
+run.bat
+```
+
+## Usage
 
 ### IMEI Fix
 
-1. **Cihaz Sekmesi**: CihazÄ±nÄ±zÄ± baÄŸlayÄ±n ve modu seÃ§in (ADB/Fastboot/EDL)
-2. **IMEI Fix Sekmesi**: 
-   - Mevcut IMEI'yi okuyun
-   - Yeni IMEI girin veya rastgele oluÅŸturun
-   - Cihaz markasÄ±na uygun butona tÄ±klayÄ±n
+1. **Device Tab**: Connect your device and select the connection mode
+2. **IMEI Fix Tab**:
+   - Read the current IMEI
+   - Enter a new IMEI or generate a random one
+   - Click the button for your device brand
 
-### FRP KÄ±rma
+### FRP Bypass
 
-1. **FRP KÄ±rma Sekmesi**:
-   - FRP durumunu kontrol edin
-   - Cihaz markasÄ±na uygun unlock yÃ¶ntemini seÃ§in
-   - Ä°ÅŸlemi baÅŸlatÄ±n
+1. **FRP Unlock Tab**:
+   - Check FRP status
+   - Select the unlock method for your device brand
+   - Start the process
 
-### NVRM DÃ¼zenleme
+### Logging
 
-1. **NVRM Sekmesi**:
-   - NVRM yedeÄŸi alÄ±n (Ã¶nerilir)
-   - Offset deÄŸerini girin
-   - Oku/Yaz iÅŸlemlerini yapÄ±n
+All operations are logged to `imei_frp_tool.log`. You can view and export logs from the interface.
 
-### Bloatware KaldÄ±rma
-
-1. **Bloatware Sekmesi**:
-   - Paketleri listele
-   - KaldÄ±rÄ±lacak paketleri seÃ§in
-   - Bloatware kaldÄ±r butonuna tÄ±klayÄ±n
-
-## ğŸ”§ Desteklenen Cihazlar
-
-| Marka | Chipset DesteÄŸi |
-|-------|----------------|
-| âœ… Samsung | Exynos, Snapdragon |
-| âœ… Xiaomi | MSM, MTK, Kirin |
-| âœ… Huawei | Kirin, MTK |
-| âœ… Oppo | MTK, Snapdragon |
-| âœ… Vivo | MTK, Snapdragon |
-| âœ… Realme | MTK, Snapdragon |
-| âœ… OnePlus | Snapdragon |
-| âœ… LG | Exynos, Snapdragon |
-| âœ… Sony | Snapdragon |
-| âœ… Motorola | Snapdragon, MTK |
-
-## ğŸ“ Proje YapÄ±sÄ±
+## Project Structure
 
 ```
 IMEI-FRP-Tool/
-â”œâ”€â”€ imei_frp_tool.py      # Ana uygulama
-â”œâ”€â”€ requirements.txt       # Python baÄŸÄ±mlÄ±lÄ±klarÄ±
-â”œâ”€â”€ README.md             # Bu dosya
-â”œâ”€â”€ .gitignore            # Git ignore dosyasÄ±
-â”œâ”€â”€ run.bat               # Windows baÅŸlatÄ±cÄ±
-â””â”€â”€ imei_frp_tool.log     # Log dosyasÄ± (oluÅŸturulur)
+├── imei_frp_tool.py      # Main application
+├── requirements.txt       # Python dependencies
+├── README.md             # This file
+├── CHANGELOG.md          # Changelog
+├── .gitignore            # Git ignore
+├── run.bat               # Windows launcher
+└── imei_frp_tool.log     # Log file (created at runtime)
 ```
 
-## ğŸ› ï¸ SÄ±nÄ±flar
+## Classes
 
-- `ADBHelper`: ADB komutlarÄ± iÃ§in
-- `FastbootHelper`: Fastboot komutlarÄ± iÃ§in
-- `EDLHelper`: Qualcomm EDL modu iÃ§in
-- `IMEIManager`: IMEI iÅŸlemleri iÃ§in
-- `FRPUnlocker`: FRP kilidi aÃ§ma iÃ§in
-- `NVRMEditor`: NVRM dÃ¼zenleme iÃ§in
-- `BloatwareRemover`: Bloatware kaldÄ±rma iÃ§in
-- `IMEIFRPToolApp`: Ana GUI uygulamasÄ±
+- `ADBHelper`: For ADB commands
+- `FastbootHelper`: For Fastboot commands
+- `IMEIManager`: For IMEI operations
+- `FRPUnlocker`: For FRP unlock operations
+- `IMEIFRPToolApp`: Main GUI application
 
-## ğŸ“ Log DosyasÄ±
+## Download
 
-TÃ¼m iÅŸlemler `imei_frp_tool.log` dosyasÄ±na kaydedilir. Log'u arayÃ¼zden gÃ¶rÃ¼ntÃ¼leyebilir ve dÄ±ÅŸarÄ± aktarabilirsiniz.
+- **IMEI-FRP-Tool-Pro.exe**: [Download](https://github.com/skizilisik/IMEI-FRP-Tool/releases/download/v1.0.0/IMEI-FRP-Tool-Pro.exe)
+- **Source Code**: [GitHub](https://github.com/skizilisik/IMEI-FRP-Tool)
 
-## ğŸ“„ Lisans
+## License
 
-Bu proje MIT lisansÄ± ile lisanslanmÄ±ÅŸtÄ±r.
+This project is licensed under the MIT License.
 
-## ğŸ¤ KatkÄ±da Bulunma
+## Contributing
 
-Ä°stekler ve hatalar iÃ§in issue aÃ§abilirsiniz.
+1. Fork this project
+2. Create a feature branch (`git checkout -b feature/AmazingFeature`)
+3. Commit your changes (`git commit -m 'Add some AmazingFeature'`)
+4. Push to the branch (`git push origin feature/AmazingFeature`)
+5. Open a Pull Request
 
-1. Bu projeyi fork edin
-2. Feature branch oluÅŸturun (`git checkout -b feature/AmazingFeature`)
-3. DeÄŸiÅŸikliklerinizi commit edin (`git commit -m 'Add some AmazingFeature'`)
-4. Branch'i push edin (`git push origin feature/AmazingFeature`)
-5. Pull Request aÃ§Ä±n
+## Contact
 
-## ğŸ“ Ä°letiÅŸim
+- GitHub: [skizilisik](https://github.com/skizilisik)
+- Project Link: [https://github.com/skizilisik/IMEI-FRP-Tool](https://github.com/skizilisik/IMEI-FRP-Tool)
 
-Ä°letiÅŸim - [SÃ¼leyman KÄ±zÄ±liÅŸik](mailto:info@example.com)
+## Disclaimer
 
-Proje BaÄŸlantÄ±sÄ±: [https://github.com/skizilisik/IMEI-FRP-Tool](https://github.com/skizilisik/IMEI-FRP-Tool)
-
-## â­ Star History
-
-[![Star History Chart](https://api.star-history.com/svg?repos=skizilisik/IMEI-FRP-Tool&type=Date)](https://star-history.com/#skizilisik/IMEI-FRP-Tool&Date)
-
----
-
-**Not**: Bu araÃ§ eÄŸitim amaÃ§lÄ±dÄ±r. KullanÄ±mÄ±ndan dolayÄ± sorumluluk kabul edilmez.
+This tool is for educational purposes only. The author is not responsible for any misuse or damage caused by this tool.
