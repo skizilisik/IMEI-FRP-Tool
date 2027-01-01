@@ -593,7 +593,7 @@ class IMEIManager:
         total = 0
         for i, digit in enumerate(reversed(imei_base)):
             d = int(digit)
-            if i % 2 == 1:
+            if i % 2 == 0:
                 d *= 2
                 if d > 9:
                     d -= 9
