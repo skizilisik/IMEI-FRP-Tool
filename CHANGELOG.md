@@ -4,6 +4,33 @@ All notable changes to this project are documented in this file.
 
 ## [1.2.0] - 2027-01-01
 
+### Critical IMEI Data Backup / Write
+- New **Critical IMEI Data** card: one-click backup of every IMEI-bearing partition
+  (`modemst1/2`, `fsg`, `fsc`, `persist`; MTK: `nvram`, `nvdata`, `nvcfg`,
+  `protect1/2`, `proinfo`, `seccfg`) **plus** the live EFS/NV files
+  (`/efs/imei`, `nv_data*`, `/persist/rfs`, `/mnt/vendor/nv*`) archived as `tar.gz`
+- Each backup is a self-contained `critical_<codename>_<time>/` folder with
+  partition images, file archive, `MANIFEST.txt` and MD5 checksums, and also emits a
+  reference-style `<codename>_nvram__<time>.zip` (`nvram.img`, `nvdata.img`, ...)
+- **Write / Restore Critical Backup** pushes and writes the archive and images back
+  via root/TWRP `dd`
+- **Flash NVRAM .zip** accepts the existing MTK reference backups
+  (`*_nvram__*.zip`, e.g. Ruby/Obsidian backups): extracts only the whitelisted
+  NV images and writes them to matching partitions; `vbmeta`/firmware entries are ignored
+- MTK profile partition list corrected to the real by-name set used by those zips
+- Note: the 1319-byte `devPubKeyModulus_*.bin` files in third-party tool folders are
+  authorization artifacts, not IMEI storage; the actual IMEI data is in the NVRAM images
+
+### Device Profiles
+- **Redmi Note 13 Pro 5G / POCO X6 5G (`garnet`, SM7435 / HyperOS)** profile added
+  with an honest **Limited / Secure** capability flag and a dedicated guide:
+  dial-code Diag (`*#*#73694364#*#*`), Board-ID checks, warning not to erase
+  EFS/modemst on a locked bootloader, the board-resistor + authorized-NV reality,
+  and the supported own-QCN restore route
+- **Device-Specific Repair Guide** button in the Repair profile card opens the
+  matching guide for `garnet` / `tucana` / generic devices
+- Added garnet model codes (2312DRA50G/C/I, 2312CRAD3C) to supported models
+
 ### Language
 - **TR / EN language switch** in the footer; preference saved to `config.json`
 - Full Turkish translation of menus, tabs, cards, buttons and labels (`lang_tr.py`)
