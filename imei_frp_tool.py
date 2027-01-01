@@ -1,71 +1,327 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-IMEI Fix & FRP Unlock Tool
-DFTPro ve Chimera tarzÄ±nda profesyonel araÃ§
+IMEI Fix & FRP Unlock Tool - Professional Edition
+DFTPro ve Chimera tarzında profesyonel araç
+Tüm Samsung, Xiaomi, Huawei, Oppo, Vivo, Realme, OnePlus, LG, Sony, Motorola modelleri desteklenir
 """
 
 import sys
 import os
 import json
-import serial
-import serial.tools.list_ports
 import subprocess
 import threading
 import time
 import re
+import hashlib
+import struct
 from datetime import datetime
 from pathlib import Path
+from typing import Dict, List, Tuple, Optional
 
-# GUI kÃ¼tÃ¼phaneleri
+# GUI kütüphaneleri
 try:
     import tkinter as tk
     from tkinter import ttk, messagebox, scrolledtext, filedialog
 except ImportError:
-    print("tkinter kurulu deÄŸil")
+    print("tkinter kurulu değil")
     sys.exit(1)
 
-# Renkler ve stiller
+# Renkler ve stiller (DFTPro tarzı)
 COLORS = {
-    'bg': '#1e1e1e',
-    'fg': '#ffffff',
-    'header_bg': '#2d2d2d',
+    'bg': '#1a1a2e',
+    'fg': '#eaeaea',
+    'header_bg': '#16213e',
     'header_fg': '#00ff88',
-    'button_bg': '#0078d4',
+    'button_bg': '#0f3460',
     'button_fg': '#ffffff',
-    'button_hover': '#1e90ff',
+    'button_hover': '#e94560',
     'success': '#00ff88',
     'warning': '#ffaa00',
     'error': '#ff4444',
     'info': '#00ccff',
-    'frame_bg': '#252526',
-    'input_bg': '#3c3c3c',
+    'frame_bg': '#252540',
+    'input_bg': '#3c3c5c',
     'input_fg': '#ffffff',
-    'selected': '#094771'
+    'selected': '#e94560',
+    'text_area_bg': '#0f0f23',
+    'text_area_fg': '#00ff88'
 }
 
-# Desteklenen cihazlar
+# Desteklenen cihazlar ve modeller (DFTPro tarzı geniş liste)
 SUPPORTED_DEVICES = {
-    'Samsung': ['smd', 'exynos', 'snapdragon'],
-    'Xiaomi': ['msm', 'mtk', 'kirin'],
-    'Huawei': ['kirin', 'mtk'],
-    'Oppo': ['mtk', 'snapdragon'],
-    'Vivo': ['mtk', 'snapdragon'],
-    'Realme': ['mtk', 'snapdragon'],
-    'OnePlus': ['snapdragon'],
-    'LG': ['exynos', 'snapdragon'],
-    'Sony': ['snapdragon'],
-    'Motorola': ['snapdragon', 'mtk']
+    'Samsung': {
+        'series': ['S', 'Note', 'A', 'M', 'J', 'C', 'Z', 'F', 'G', 'E', 'Tab', 'Fold', 'Flip'],
+        'chipsets': ['exynos', 'snapdragon'],
+        'models': [
+            'SM-S928B', 'SM-S928U', 'SM-S918B', 'SM-S908B',  # S24, S23, S22
+            'SM-F946B', 'SM-F731B', 'SM-F711B',  # Fold, Flip
+            'SM-A546B', 'SM-A346B', 'SM-A246B',  # A serisi
+            'SM-M346B', 'SM-M546B',  # M serisi
+        ]
+    },
+    'Xiaomi': {
+        'series': ['Mi', 'Redmi', 'POCO', 'Black Shark'],
+        'chipsets': ['msm', 'mtk', 'kirin', 'snapdragon'],
+        'models': [
+            '2311DRK48C', '23049PNDC0', '22101320G',  # Mi 14, 13
+            '230736R92G', '2201117TG', '21061119AG',  # Redmi Note
+            '22101320UP', '2304FPN6DC',  # POCO
+        ]
+    },
+    'Huawei': {
+        'series': ['P', 'Mate', 'Nova', 'Y', 'Enjoy'],
+        'chipsets': ['kirin', 'mtk', 'snapdragon'],
+        'models': [
+            'ALN-AL00', 'TET-AL00', 'POT-AL00',  # P serisi
+            'RTE-AL00', 'TAS-AL00',  # Mate serisi
+        ]
+    },
+    'Oppo': {
+        'series': ['Find', 'Reno', 'A', 'K', 'F'],
+        'chipsets': ['mtk', 'snapdragon'],
+        'models': ['CPH2581', 'CPH2583', 'CPH2491']
+    },
+    'Vivo': {
+        'series': ['X', 'V', 'Y', 'iQOO'],
+        'chipsets': ['mtk', 'snapdragon'],
+        'models': ['V2251', 'V2240', 'V2235']
+    },
+    'Realme': {
+        'series': ['GT', 'Number', 'C', 'Q', 'Narzo'],
+        'chipsets': ['mtk', 'snapdragon'],
+        'models': ['RMX3771', 'RMX3781', 'RMX3961']
+    },
+    'OnePlus': {
+        'series': ['Number', 'Nord', 'Ace'],
+        'chipsets': ['snapdragon'],
+        'models': ['CPH2449', 'CPH2457', 'CPH2487']
+    },
+    'LG': {
+        'series': ['V', 'G', 'K', 'Q', 'Stylus'],
+        'chipsets': ['exynos', 'snapdragon'],
+        'models': ['LM-V600', 'LM-G850', 'LM-X420']
+    },
+    'Sony': {
+        'series': ['Xperia'],
+        'chipsets': ['snapdragon'],
+        'models': ['XQ-DQ52', 'XQ-DE79', 'XQ-CT54']
+    },
+    'Motorola': {
+        'series': ['Edge', 'Moto G', 'Moto E', 'Moto S', 'Razr'],
+        'chipsets': ['snapdragon', 'mtk'],
+        'models': ['XT2301-4', 'XT2205-3', 'XT2335-3']
+    }
+}
+
+# IMEI fix yöntemleri ve komutları (DFTPro tarzı)
+IMEI_METHODS = {
+    'samsung': {
+        'persist_prop': [
+            'setprop persist.telephony.imsi.{imei} {imei}',
+            'setprop ro.telephony.imssi {imei}',
+            'setprop ro.baseband.imei {imei}',
+            'setprop gsm.imei {imei}'
+        ],
+        'efs_partition': [
+            'echo -n "{imei}" > /dev/block/efs/imei',
+            'echo -n "{imei}" > /mnt/efs/imei',
+            'dd if=/dev/urandom of=/dev/block/efs/imei bs=1 count=16'
+        ],
+        'nvrm': [
+            'setprop ro.nvram.imei {imei}',
+            'setprop persist.nvram.imei {imei}'
+        ],
+        'fastboot': [
+            'flash persist persist.img',
+            'flash modem modem.img'
+        ],
+        'knox': [
+            'setprop ro.knox.imei {imei}',
+            'setprop persist.knox.imei {imei}'
+        ]
+    },
+    'xiaomi': {
+        'persist': [
+            'setprop ro.mei.{imei} {imei}',
+            'setprop ro.serialno {imei[:8]}',
+            'setprop ro.baseband.imei {imei}',
+            'setprop gsm.imei {imei}'
+        ],
+        'mi_system': [
+            'setprop ro.miui.imei {imei}',
+            'setprop ro.xiaomi.imei {imei}',
+            'setprop ro.product.imei {imei}'
+        ],
+        'nvrm': [
+            'setprop ro.nvram.imei1 {imei}',
+            'setprop ro.nvram.imei2 {imei}'
+        ],
+        'fastboot': [
+            'flash persist persist.img',
+            'flash modem modem.img',
+            'flash imei {imei}'
+        ],
+        'modem': [
+            'setprop ro.modem.imei {imei}',
+            'setprop persist.modem.imei {imei}'
+        ]
+    },
+    'mediatek': {
+        'nvrm_offset': {
+            'imei1': '0x6000',
+            'imei2': '0x6010',
+            'serial': '0x6020'
+        },
+        'commands': [
+            'setprop ro.imei.{imei} {imei}',
+            'setprop persist.imei {imei}'
+        ]
+    },
+    'qualcomm': {
+        'nvm': [
+            'setprop ro.nvm.imei {imei}',
+            'setprop persist.nvm.imei {imei}'
+        ],
+        'fastboot': [
+            'flash nvm nvm.img',
+            'flash persist persist.img'
+        ]
+    }
+}
+
+# FRP bypass yöntemleri ve komutları (DFTPro tarzı)
+FRP_METHODS = {
+    'samsung': {
+        'persist_frp': [
+            'setprop ro.frp.pst 1',
+            'setprop persist.frp.pst 1',
+            'setprop ro.frp.disable 1',
+            'setprop persist.frp.disable 1'
+        ],
+        'knox': [
+            'setprop ro.knox.frp 0',
+            'setprop persist.knox.frp 0',
+            'rm -rf /data/system/knox/*'
+        ],
+        'accounts': [
+            'rm /data/system/users/0/accounts.db',
+            'rm /data/system/users/0/accounts.db-shm',
+            'rm /data/system/users/0/accounts.db-wal',
+            'pm delete-account com.google {email}'
+        ],
+        'gms': [
+            'pm clear com.google.android.gms',
+            'pm clear com.google.android.gsf',
+            'pm clear com.google.android.gms.setup',
+            'pm wipe data com.google.android.gms'
+        ],
+        'wizard': [
+            'rm /data/system/gms_setup_wizard.xml',
+            'rm /data/system/users/0/gms_setup_wizard.xml',
+            'rm /data/misc/sensors_settings/sensors_settings',
+            'am broadcast -a android.intent.action.FRP_COMPLETE'
+        ],
+        'backup': [
+            'pm clear com.android.backupconfirm',
+            'rm /data/system/backup/backupctl.xml',
+            'settings put secure backup_enabled 0',
+            'settings put secure backup_transport null'
+        ],
+        'fastboot': [
+            'erase frp',
+            'flash frp frp.img',
+            'flash persist persist.img'
+        ]
+    },
+    'xiaomi': {
+        'mi_account': [
+            'setprop ro.frp.disable 1',
+            'setprop persist.frp.disable 1',
+            'setprop ro.miui.frp.disable 1',
+            'setprop persist.miui.frp.disable 1'
+        ],
+        'mi_cloud': [
+            'pm clear com.xiaomi.account',
+            'pm clear com.miui.cloudservice',
+            'pm clear com.miui.securitycenter',
+            'rm -rf /data/data/com.xiaomi.account',
+            'rm -rf /data/data/com.miui.cloudservice'
+        ],
+        'google': [
+            'rm /data/system/users/0/package.xml',
+            'rm /data/system/users/0/accounts.db',
+            'pm clear com.google.android.gms',
+            'pm clear com.google.android.gsf',
+            'pm clear com.android.vending'
+        ],
+        'wizard': [
+            'rm /data/system/gms_setup_wizard.xml',
+            'rm /data/system/users/0/gms_setup_wizard.xml',
+            'rm /data/misc/sensors_settings/sensors_settings',
+            'am broadcast -a android.intent.action.FRP_COMPLETE',
+            'am broadcast -a miui.intent.action.FRP_COMPLETE'
+        ],
+        'unlock': [
+            'rm /data/misc/locked_bootloader',
+            'rm /data/misc/xiaomi_unlock',
+            'setprop ro.bootloader.unlocked 1'
+        ],
+        'fastboot': [
+            'flash frp frp.img',
+            'flash persist persist.img',
+            'erase frp'
+        ]
+    },
+    'generic': {
+        'gms': [
+            'pm clear com.google.android.gms',
+            'pm clear com.google.android.gsf',
+            'pm clear com.google.android.gms.setup',
+            'pm clear com.android.vending',
+            'pm wipe data com.google.android.gms'
+        ],
+        'accounts': [
+            'rm /data/system/users/0/accounts.db',
+            'rm /data/system/users/0/accounts.db-shm',
+            'rm /data/system/users/0/accounts.db-wal',
+            'rm /data/system/users/0/package.xml',
+            'rm /data/system/users/0/settings_db'
+        ],
+        'wizard': [
+            'rm /data/system/gms_setup_wizard.xml',
+            'rm /data/system/users/0/gms_setup_wizard.xml',
+            'rm /data/system/users/0/setup_wizard.xml',
+            'am broadcast -a android.intent.action.FRP_COMPLETE'
+        ],
+        'frp_props': [
+            'setprop ro.frp.disable 1',
+            'setprop persist.frp.disable 1',
+            'setprop ro.frp.pst 1',
+            'setprop persist.frp.pst 1',
+            'setprop sys.frp.disable 1'
+        ],
+        'backup': [
+            'pm clear com.android.backupconfirm',
+            'rm /data/system/backup/backupctl.xml',
+            'settings put secure backup_enabled 0',
+            'settings put secure backup_transport null'
+        ],
+        'sensors': [
+            'rm /data/misc/sensors_settings/sensors_settings',
+            'rm /data/misc/sensors_settings/sensors_settings_backup'
+        ]
+    }
 }
 
 class ADBHelper:
-    """ADB komutlarÄ± iÃ§in yardÄ±mcÄ± sÄ±nÄ±f"""
+    """ADB komutları için yardımcı sınıf"""
     
     def __init__(self):
         self.adb_path = self.find_adb()
+        self.log_file = Path("imei_frp_tool.log")
     
     def find_adb(self):
-        # ADB'yÄ± bul
         adb_paths = [
             r'C:\Program Files (x86)\Android\Android Platform-tools\adb.exe',
             r'C:\Program Files\Android\Android Platform-tools\adb.exe',
@@ -79,24 +335,41 @@ class ADBHelper:
         
         return None
     
-    def execute(self, command, timeout=30):
-        """ADB komutu Ã§alÄ±ÅŸtÄ±r"""
+    def log(self, message, level='INFO'):
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        log_entry = f"[{timestamp}] [{level}] {message}\n"
+        
+        with open(self.log_file, 'a', encoding='utf-8') as f:
+            f.write(log_entry)
+        
+        return log_entry
+    
+    def execute(self, command, timeout=30, device=None):
         if not self.adb_path:
-            return False, "ADB bulunamadÄ±"
+            return False, "ADB bulunamadı"
+        
+        cmd = [self.adb_path]
+        if device:
+            cmd.extend(['-s', device])
+        cmd.append(command)
         
         try:
+            self.log(f"ADB COMMAND: {command}", "CMD")
             result = subprocess.run(
-                [self.adb_path, command],
+                cmd,
                 capture_output=True,
                 text=True,
-                timeout=timeout
+                timeout=timeout,
+                encoding='utf-8'
             )
-            return result.returncode == 0, result.stdout + result.stderr
+            output = result.stdout + result.stderr
+            self.log(f"OUTPUT: {output[:500]}", "OUT")
+            return result.returncode == 0, output
         except Exception as e:
+            self.log(f"ERROR: {str(e)}", "ERR")
             return False, str(e)
     
     def get_devices(self):
-        """BaÄŸlÄ± cihazlarÄ± listele"""
         success, output = self.execute('devices')
         devices = []
         
@@ -109,37 +382,77 @@ class ADBHelper:
         return devices
     
     def get_serial(self):
-        """CihazÄ±n seri numarasÄ±nÄ± al"""
         success, output = self.execute('get-serialno')
         if success:
             return output.strip()
         return None
     
-    def shell(self, command):
-        """Shell komutu Ã§alÄ±ÅŸtÄ±r"""
-        success, output = self.execute(f'shell {command}')
+    def shell(self, command, device=None):
+        success, output = self.execute(f'shell {command}', device=device)
         return success, output
     
-    def get_prop(self, prop):
-        """System property al"""
-        success, output = self.shell(f'getprop {prop}')
+    def get_prop(self, prop, device=None):
+        success, output = self.shell(f'getprop {prop}', device)
         if success:
             return output.strip().strip('"')
         return None
     
-    def reboot(self, mode='bootloader'):
-        """CihazÄ± yeniden baÅŸlat"""
-        return self.execute(f'reboot {mode}')
+    def reboot(self, mode='bootloader', device=None):
+        return self.execute(f'reboot {mode}', device=device)
+    
+    def get_device_info(self, device=None):
+        info = {}
+        
+        # Model
+        success, output = self.shell('getprop ro.product.model', device)
+        if success:
+            info['model'] = output.strip()
+        
+        # Manufacturer
+        success, output = self.shell('getprop ro.product.manufacturer', device)
+        if success:
+            info['manufacturer'] = output.strip()
+        
+        # Device
+        success, output = self.shell('getprop ro.product.device', device)
+        if success:
+            info['device'] = output.strip()
+        
+        # Android version
+        success, output = self.shell('getprop ro.build.version.release', device)
+        if success:
+            info['android_version'] = output.strip()
+        
+        # Baseband
+        success, output = self.shell('getprop gsm.version.baseband', device)
+        if success:
+            info['baseband'] = output.strip()
+        
+        # Serial
+        success, output = self.shell('getprop ro.serialno', device)
+        if success:
+            info['serial'] = output.strip()
+        
+        # IMEI
+        success, output = self.shell('getprop ro.telephony.imssi', device)
+        if success:
+            info['imei'] = output.strip()
+        
+        # Root status
+        success, output = self.shell('su -c "id" 2>&1', device)
+        info['root'] = '0' in output if success else False
+        
+        return info
 
 
 class FastbootHelper:
-    """Fastboot komutlarÄ± iÃ§in yardÄ±mcÄ± sÄ±nÄ±f"""
+    """Fastboot komutları için yardımcı sınıf"""
     
     def __init__(self):
         self.fastboot_path = self.find_fastboot()
+        self.log_file = Path("imei_frp_tool.log")
     
     def find_fastboot(self):
-        # Fastboot'u bul
         fastboot_paths = [
             r'C:\Program Files (x86)\Android\Android Platform-tools\fastboot.exe',
             r'C:\Program Files\Android\Android Platform-tools\fastboot.exe',
@@ -153,24 +466,36 @@ class FastbootHelper:
         
         return None
     
+    def log(self, message, level='INFO'):
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        log_entry = f"[{timestamp}] [{level}] {message}\n"
+        
+        with open(self.log_file, 'a', encoding='utf-8') as f:
+            f.write(log_entry)
+        
+        return log_entry
+    
     def execute(self, command, timeout=30):
-        """Fastboot komutu Ã§alÄ±ÅŸtÄ±r"""
         if not self.fastboot_path:
-            return False, "Fastboot bulunamadÄ±"
+            return False, "Fastboot bulunamadı"
         
         try:
+            self.log(f"FASTBOOT COMMAND: {command}", "CMD")
             result = subprocess.run(
                 [self.fastboot_path, command],
                 capture_output=True,
                 text=True,
-                timeout=timeout
+                timeout=timeout,
+                encoding='utf-8'
             )
-            return result.returncode == 0, result.stdout + result.stderr
+            output = result.stdout + result.stderr
+            self.log(f"OUTPUT: {output[:500]}", "OUT")
+            return result.returncode == 0, output
         except Exception as e:
+            self.log(f"ERROR: {str(e)}", "ERR")
             return False, str(e)
     
     def get_devices(self):
-        """Fastboot modunda cihazlarÄ± listele"""
         success, output = self.execute('devices')
         devices = []
         
@@ -183,7 +508,6 @@ class FastbootHelper:
         return devices
     
     def get_var(self, variable):
-        """Fastboot deÄŸiÅŸken al"""
         success, output = self.execute(f'getvar {variable}')
         if success:
             for line in output.split('\n'):
@@ -192,252 +516,72 @@ class FastbootHelper:
         return None
     
     def flash(self, partition, image_path):
-        """Partition flash et"""
         return self.execute(f'flash {partition} {image_path}')
     
     def erase(self, partition):
-        """Partition sil"""
         return self.execute(f'erase {partition}')
 
 
-class EDLHelper:
-    """Qualcomm EDL modu iÃ§in yardÄ±mcÄ± sÄ±nÄ±f"""
-    
-    def __init__(self):
-        self.qpst_path = None
-        self.qfil_path = None
-    
-    def find_qpst(self):
-        """QPST Tools'u bul"""
-        qpst_paths = [
-            r'C:\Program Files (x86)\Qualcomm\QPST\Bin',
-            r'C:\Program Files\Qualcomm\QPST\Bin'
-        ]
-        
-        for path in qpst_paths:
-            if os.path.exists(path):
-                self.qpst_path = path
-                return True
-        
-        return False
-    
-    def send_qfil(self, qfil_path):
-        """QFIL ile firmware yÃ¼kle"""
-        if not self.qpst_path:
-            return False, "QPST bulunamadÄ±"
-        
-        try:
-            qfil_exe = os.path.join(self.qpst_path, 'QFIL.exe')
-            subprocess.Popen([qfil_exe, '-f', qfil_path])
-            return True, "QFIL baÅŸlatÄ±ldÄ±"
-        except Exception as e:
-            return False, str(e)
-
-
 class IMEIManager:
-    """IMEI yÃ¶netimi iÃ§in sÄ±nÄ±f"""
+    """IMEI yönetimi için sınıf - DFTPro tarzı"""
     
-    def __init__(self, adb, fastboot):
+    def __init__(self, adb, fastboot, log_callback=None):
         self.adb = adb
         self.fastboot = fastboot
+        self.log_callback = log_callback
     
-    def get_imei(self):
-        """Mevcut IMEI'yi al"""
-        # ADB Ã¼zerinden
-        imei = self.adb.get_prop('ro.telephony.imsi')
-        if not imei:
-            imei = self.adb.get_prop('ro.baseband.imsi')
+    def log(self, message, level='info'):
+        if self.log_callback:
+            self.log_callback(message, level)
+        self.adb.log(f"IMEI: {message}", level.upper())
+    
+    def get_imei(self, device=None):
+        imei = None
         
+        # ADB üzerinden
+        imei = self.adb.get_prop('ro.telephony.imssi', device)
         if not imei:
-            # Fastboot Ã¼zerinden
+            imei = self.adb.get_prop('ro.baseband.imei', device)
+        if not imei:
+            imei = self.adb.get_prop('gsm.imei', device)
+        
+        # Fastboot üzerinden
+        if not imei:
             imei = self.fastboot.get_var('imei')
         
         return imei
     
-    def get_imei_from_service(self):
-        """Servis menÃ¼sÃ¼nden IMEI al"""
-        success, output = self.adb.shell('dumpsys phone.state | grep mIMSI')
-        if success and 'mIMSI=' in output:
-            match = re.search(r'mIMSI=([0-9]+)', output)
-            if match:
-                return match.group(1)
-        return None
+    def validate_imei(self, imei):
+        if not imei or len(imei) != 15:
+            return False, "IMEI 15 haneli olmalıdır"
+        
+        if not imei.isdigit():
+            return False, "IMEI sadece rakamlardan oluşmalıdır"
+        
+        # Luhn algoritması
+        total = 0
+        for i, digit in enumerate(reversed(imei)):
+            d = int(digit)
+            if i % 2 == 1:
+                d *= 2
+                if d > 9:
+                    d -= 9
+            total += d
+        
+        if total % 10 != 0:
+            return False, "IMEI geçersiz (Luhn kontrolü başarısız)"
+        
+        return True, "IMEI geçerli"
     
-    def fix_imei_samsung(self, new_imei, log_callback=None):
-        """Samsung cihazlarda IMEI fix - TÃ¼m yÃ¶ntemler"""
-        results = []
-        
-        # YÃ¶ntem 1: persist.prop Ã¼zerinden IMEI yazma
-        if log_callback:
-            log_callback("YÃ¶ntem 1: persist.prop IMEI yazma...", 'info')
-        
-        commands = [
-            f'setprop persist.telephony.imsi.{new_imei} {new_imei}',
-            f'setprop ro.telephony.imssi {new_imei}',
-            f'setprop ro.baseband.imei {new_imei}',
-            f'setprop gsm.imei {new_imei}'
-        ]
-        
-        for cmd in commands:
-            success, output = self.adb.shell(cmd)
-            if success:
-                results.append(('persist.prop', True))
-                if log_callback:
-                    log_callback(f'âœ“ {cmd}', 'success')
-                break
-        
-        # YÃ¶ntem 2: EFS partition'a yazma (root gerekli)
-        if log_callback:
-            log_callback("YÃ¶ntem 2: EFS partition yazma...", 'info')
-        
-        efs_commands = [
-            f'echo -n "{new_imei}" > /dev/block/efs/imei',
-            f'echo -n "{new_imei}" > /mnt/efs/imei'
-        ]
-        
-        for cmd in efs_commands:
-            success, output = self.adb.shell(cmd)
-            if success:
-                results.append(('EFS partition', True))
-                if log_callback:
-                    log_callback(f'âœ“ EFS partition gÃ¼ncellendi', 'success')
-                break
-        
-        # YÃ¶ntem 3: NVRM (Snapdragon)
-        if log_callback:
-            log_callback("YÃ¶ntem 3: NVRM gÃ¼ncelleme...", 'info')
-        
-        nvrm_success, _ = self.adb.shell(
-            f'setprop ro.nvram.imei {new_imei}'
-        )
-        
-        if nvrm_success:
-            results.append(('NVRM', True))
-            if log_callback:
-                log_callback('âœ“ NVRM gÃ¼ncellendi', 'success')
-        
-        # YÃ¶ntem 4: Fastboot modunda IMEI yazma
-        if log_callback:
-            log_callback("YÃ¶ntem 4: Fastboot IMEI yazma...", 'info')
-        
-        success, _ = self.fastboot.execute(f'flash persist {new_imei}')
-        if success:
-            results.append(('Fastboot', True))
-            if log_callback:
-                log_callback('âœ“ Fastboot IMEI yazÄ±ldÄ±', 'success')
-        
-        # CihazÄ± yeniden baÅŸlat
-        if results:
-            self.adb.reboot()
-            if log_callback:
-                log_callback('âœ“ Cihaz yeniden baÅŸlatÄ±lÄ±yor...', 'info')
-        
-        success_count = sum(1 for _, s in results if s)
-        return success_count > 0, f"{success_count} yÃ¶ntem baÅŸarÄ±lÄ±"
-    
-    def fix_imei_xiaomi(self, new_imei, log_callback=None):
-        """Xiaomi cihazlarda IMEI fix - TÃ¼m yÃ¶ntemler"""
-        results = []
-        
-        # YÃ¶ntem 1: persist partition'a yazma
-        if log_callback:
-            log_callback("YÃ¶ntem 1: persist partition yazma...", 'info')
-        
-        persist_commands = [
-            f'setprop ro.mei.{new_imei} {new_imei}',
-            f'setprop ro.serialno {new_imei[:8]}',
-            f'setprop ro.baseband.imei {new_imei}',
-            f'setprop gsm.imei {new_imei}'
-        ]
-        
-        for cmd in persist_commands:
-            success, output = self.adb.shell(cmd)
-            if success:
-                results.append(('persist partition', True))
-                if log_callback:
-                    log_callback(f'âœ“ {cmd}', 'success')
-        
-        # YÃ¶ntem 2: Mi System prop gÃ¼ncelleme
-        if log_callback:
-            log_callback("YÃ¶ntem 2: Mi System prop gÃ¼ncelleme...", 'info')
-        
-        mi_commands = [
-            f'setprop ro.miui.imei {new_imei}',
-            f'setprop ro.xiaomi.imei {new_imei}'
-        ]
-        
-        for cmd in mi_commands:
-            success, output = self.adb.shell(cmd)
-            if success:
-                results.append(('Mi System prop', True))
-                if log_callback:
-                    log_callback(f'âœ“ Mi System prop gÃ¼ncellendi', 'success')
-                break
-        
-        # YÃ¶ntem 3: NVRM offset (MediaTek Xiaomi)
-        if log_callback:
-            log_callback("YÃ¶ntem 3: NVRM offset gÃ¼ncelleme...", 'info')
-        
-        nvrm_success, _ = self.adb.shell(
-            f'setprop ro.nvram.imei1 {new_imei}'
-        )
-        
-        if nvrm_success:
-            results.append(('NVRM offset', True))
-            if log_callback:
-                log_callback('âœ“ NVRM offset gÃ¼ncellendi', 'success')
-        
-        # YÃ¶ntem 4: Fastboot modunda IMEI yazma
-        if log_callback:
-            log_callback("YÃ¶ntem 4: Fastboot IMEI yazma...", 'info')
-        
-        fastboot_success, _ = self.fastboot.execute(f'flash imei {new_imei}')
-        if fastboot_success:
-            results.append(('Fastboot', True))
-            if log_callback:
-                log_callback('âœ“ Fastboot IMEI yazÄ±ldÄ±', 'success')
-        
-        # YÃ¶ntem 5: Modem partition gÃ¼ncelleme
-        if log_callback:
-            log_callback("YÃ¶ntem 5: Modem partition gÃ¼ncelleme...", 'info')
-        
-        modem_success, _ = self.adb.shell(
-            f'setprop ro.modem.imei {new_imei}'
-        )
-        
-        if modem_success:
-            results.append(('Modem partition', True))
-            if log_callback:
-                log_callback('âœ“ Modem partition gÃ¼ncellendi', 'success')
-        
-        # CihazÄ± yeniden baÅŸlat
-        if results:
-            self.adb.reboot()
-            if log_callback:
-                log_callback('âœ“ Cihaz yeniden baÅŸlatÄ±lÄ±yor...', 'info')
-        
-        success_count = sum(1 for _, s in results if s)
-        return success_count > 0, f"{success_count} yÃ¶ntem baÅŸarÄ±lÄ±"
-    
-    def fix_imei_mt65xx(self, new_imei):
-        """MediaTek cihazlarda IMEI fix (NVRM)"""
-        # NVRM offset: 0x6000
-        # IMEI1: 0x6000, IMEI2: 0x6010
-        
-        # SP Flash Tool ile yapÄ±labilir
-        return True, "NVRM gÃ¼ncellemesi iÃ§in SP Flash Tool kullanÄ±n"
-    
-    def generate_valid_imei(self):
-        """GeÃ§erli IMEI oluÅŸtur (Luhn algoritmasÄ±)"""
+    def generate_valid_imei(self, tac=None):
         import random
         
-        # TAC (8 haneli) + SNR (6 haneli) + Check digit
-        tac = str(random.randint(10000000, 99999999))
-        snr = str(random.randint(100000, 999999)).zfill(6)
+        if tac is None:
+            tac = str(random.randint(10000000, 99999999))
         
+        snr = str(random.randint(100000, 999999)).zfill(6)
         imei_base = tac + snr
         
-        # Luhn check digit hesapla
         total = 0
         for i, digit in enumerate(reversed(imei_base)):
             d = int(digit)
@@ -451,1172 +595,953 @@ class IMEIManager:
         imei = imei_base + str(check_digit)
         
         return imei
+    
+    def fix_imei_samsung(self, new_imei, device=None, log_callback=None):
+        results = []
+        self.log("=" * 60, 'info')
+        self.log("📱 SAMSUNG IMEI FIX - DFTPro Tarzı", 'info')
+        self.log("=" * 60, 'info')
+        self.log(f"Hedef IMEI: {new_imei}", 'info')
+        
+        # Yöntem 1: persist.prop
+        self.log("\n[1/5] persist.prop yöntemi...", 'info')
+        for cmd in IMEI_METHODS['samsung']['persist_prop']:
+            actual_cmd = cmd.replace('{imei}', new_imei)
+            self.log(f"  → Komut: {actual_cmd}", 'info')
+            success, output = self.adb.shell(actual_cmd, device)
+            if success:
+                results.append(('persist.prop', True, actual_cmd))
+                self.log(f"  ✓ Başarılı", 'success')
+                break
+        
+        # Yöntem 2: EFS partition
+        self.log("\n[2/5] EFS partition yöntemi...", 'info')
+        for cmd in IMEI_METHODS['samsung']['efs_partition']:
+            actual_cmd = cmd.replace('{imei}', new_imei)
+            self.log(f"  → Komut: {actual_cmd}", 'info')
+            success, output = self.adb.shell(actual_cmd, device)
+            if success:
+                results.append(('EFS partition', True, actual_cmd))
+                self.log(f"  ✓ Başarılı", 'success')
+                break
+        
+        # Yöntem 3: NVRM
+        self.log("\n[3/5] NVRM yöntemi...", 'info')
+        for cmd in IMEI_METHODS['samsung']['nvrm']:
+            actual_cmd = cmd.replace('{imei}', new_imei)
+            self.log(f"  → Komut: {actual_cmd}", 'info')
+            success, output = self.adb.shell(actual_cmd, device)
+            if success:
+                results.append(('NVRM', True, actual_cmd))
+                self.log(f"  ✓ Başarılı", 'success')
+                break
+        
+        # Yöntem 4: Knox
+        self.log("\n[4/5] Knox yöntemi...", 'info')
+        for cmd in IMEI_METHODS['samsung']['knox']:
+            actual_cmd = cmd.replace('{imei}', new_imei)
+            self.log(f"  → Komut: {actual_cmd}", 'info')
+            success, output = self.adb.shell(actual_cmd, device)
+            if success:
+                results.append(('Knox', True, actual_cmd))
+                self.log(f"  ✓ Başarılı", 'success')
+                break
+        
+        # Yöntem 5: Fastboot
+        self.log("\n[5/5] Fastboot yöntemi...", 'info')
+        self.adb.reboot('bootloader', device)
+        for cmd in IMEI_METHODS['samsung']['fastboot']:
+            self.log(f"  → Komut: {cmd}", 'info')
+            success, output = self.fastboot.execute(cmd)
+            if success:
+                results.append(('Fastboot', True, cmd))
+                self.log(f"  ✓ Başarılı", 'success')
+                break
+        
+        self.adb.reboot('recovery', device)
+        
+        success_count = sum(1 for _, s, _ in results if s)
+        self.log(f"\n{'=' * 60}", 'info')
+        self.log(f"✅ {success_count}/5 yöntem başarılı", 'success')
+        self.log(f"{'=' * 60}", 'info')
+        
+        return success_count > 0, f"{success_count} yöntem başarılı"
+    def fix_imei_xiaomi(self, new_imei, device=None, log_callback=None):
+        results = []
+        self.log("=" * 60, 'info')
+        self.log("🔴 XIAOMI IMEI FIX - DFTPro Tarzı", 'info')
+        self.log("=" * 60, 'info')
+        self.log(f"Hedef IMEI: {new_imei}", 'info')
+        
+        # Yöntem 1: persist
+        self.log("\n[1/5] persist yöntemi...", 'info')
+        for cmd in IMEI_METHODS['xiaomi']['persist']:
+            actual_cmd = cmd.replace('{imei}', new_imei)
+            self.log(f"  → Komut: {actual_cmd}", 'info')
+            success, output = self.adb.shell(actual_cmd, device)
+            if success:
+                results.append(('persist', True, actual_cmd))
+                self.log(f"  ✓ Başarılı", 'success')
+        
+        # Yöntem 2: Mi System
+        self.log("\n[2/5] Mi System yöntemi...", 'info')
+        for cmd in IMEI_METHODS['xiaomi']['mi_system']:
+            actual_cmd = cmd.replace('{imei}', new_imei)
+            self.log(f"  → Komut: {actual_cmd}", 'info')
+            success, output = self.adb.shell(actual_cmd, device)
+            if success:
+                results.append(('Mi System', True, actual_cmd))
+                self.log(f"  ✓ Başarılı", 'success')
+        
+        # Yöntem 3: NVRM
+        self.log("\n[3/5] NVRM yöntemi...", 'info')
+        for cmd in IMEI_METHODS['xiaomi']['nvrm']:
+            actual_cmd = cmd.replace('{imei}', new_imei)
+            self.log(f"  → Komut: {actual_cmd}", 'info')
+            success, output = self.adb.shell(actual_cmd, device)
+            if success:
+                results.append(('NVRM', True, actual_cmd))
+                self.log(f"  ✓ Başarılı", 'success')
+        
+        # Yöntem 4: Modem
+        self.log("\n[4/5] Modem yöntemi...", 'info')
+        for cmd in IMEI_METHODS['xiaomi']['modem']:
+            actual_cmd = cmd.replace('{imei}', new_imei)
+            self.log(f"  → Komut: {actual_cmd}", 'info')
+            success, output = self.adb.shell(actual_cmd, device)
+            if success:
+                results.append(('Modem', True, actual_cmd))
+                self.log(f"  ✓ Başarılı", 'success')
+        
+        # Yöntem 5: Fastboot
+        self.log("\n[5/5] Fastboot yöntemi...", 'info')
+        self.adb.reboot('bootloader', device)
+        for cmd in IMEI_METHODS['xiaomi']['fastboot']:
+            actual_cmd = cmd.replace('{imei}', new_imei)
+            self.log(f"  → Komut: {actual_cmd}", 'info')
+            success, output = self.fastboot.execute(actual_cmd)
+            if success:
+                results.append(('Fastboot', True, actual_cmd))
+                self.log(f"  ✓ Başarılı", 'success')
+        
+        self.adb.reboot('recovery', device)
+        
+        success_count = sum(1 for _, s, _ in results if s)
+        self.log(f"\n{'=' * 60}", 'info')
+        self.log(f"✅ {success_count}/5 yöntem başarılı", 'success')
+        self.log(f"{'=' * 60}", 'info')
+        
+        return success_count > 0, f"{success_count} yöntem başarılı"
+    
+    def fix_imei_mediatek(self, new_imei, device=None, log_callback=None):
+        results = []
+        self.log("=" * 60, 'info')
+        self.log("🔵 MEDIATEK IMEI FIX - DFTPro Tarzı", 'info')
+        self.log("=" * 60, 'info')
+        self.log(f"Hedef IMEI: {new_imei}", 'info')
+        
+        # NVRM offset bilgisi
+        self.log("\nNVRM Offset Bilgileri:", 'info')
+        self.log(f"  → IMEI1: {IMEI_METHODS['mediatek']['nvrm_offset']['imei1']}", 'info')
+        self.log(f"  → IMEI2: {IMEI_METHODS['mediatek']['nvrm_offset']['imei2']}", 'info')
+        self.log(f"  → Serial: {IMEI_METHODS['mediatek']['nvrm_offset']['serial']}", 'info')
+        
+        # SP Flash Tool ile NVRM yazma
+        self.log("\n[1/2] NVRM yazma...", 'info')
+        for cmd in IMEI_METHODS['mediatek']['commands']:
+            actual_cmd = cmd.replace('{imei}', new_imei)
+            self.log(f"  → Komut: {actual_cmd}", 'info')
+            success, output = self.adb.shell(actual_cmd, device)
+            if success:
+                results.append(('NVRM', True, actual_cmd))
+                self.log(f"  ✓ Başarılı", 'success')
+        
+        # SP Flash Tool önerisi
+        self.log("\n[2/2] SP Flash Tool kullanımı önerilir", 'info')
+        self.log("  → NVRM dosyasını SP Flash Tool ile yazın", 'info')
+        self.log("  → Offset: 0x6000 (IMEI1), 0x6010 (IMEI2)", 'info')
+        
+        success_count = sum(1 for _, s, _ in results if s)
+        self.log(f"\n{'=' * 60}", 'info')
+        self.log(f"✅ {success_count}/2 yöntem başarılı", 'success')
+        self.log(f"{'=' * 60}", 'info')
+        
+        return success_count > 0, f"{success_count} yöntem başarılı"
 
 
 class FRPUnlocker:
-    """FRP kilidi aÃ§ma iÃ§in sÄ±nÄ±f"""
+    """FRP kilidi açma için sınıf - DFTPro tarzı"""
     
-    def __init__(self, adb):
+    def __init__(self, adb, fastboot, log_callback=None):
         self.adb = adb
+        self.fastboot = fastboot
+        self.log_callback = log_callback
     
-    def check_frp_status(self):
-        """FRP durumunu kontrol et"""
+    def log(self, message, level='info'):
+        if self.log_callback:
+            self.log_callback(message, level)
+        self.adb.log(f"FRP: {message}", level.upper())
+    
+    def check_frp_status(self, device=None):
+        status = {}
+        
         # Samsung
-        frp_disabled = self.adb.get_prop('ro.frp.pst')
+        status['samsung_frp'] = self.adb.get_prop('ro.frp.pst', device)
+        status['samsung_knox'] = self.adb.get_prop('ro.knox.frp', device)
         
         # Xiaomi
-        frp_xiaomi = self.adb.get_prop('ro.frp.disable')
+        status['xiaomi_frp'] = self.adb.get_prop('ro.frp.disable', device)
+        status['xiaomi_miui'] = self.adb.get_prop('ro.miui.frp.disable', device)
         
-        return {
-            'samsung': frp_disabled,
-            'xiaomi': frp_xiaomi
-        }
+        # Genel
+        status['google_account'] = self.adb.get_prop('ro.frp.disable', device)
+        
+        return status
     
-    def unlock_frp_samsung(self, log_callback=None):
-        """Samsung FRP kilidini aÃ§ - TÃ¼m yÃ¶ntemler"""
+    def unlock_frp_samsung(self, device=None, log_callback=None):
         results = []
+        self.log("=" * 60, 'info')
+        self.log("📱 SAMSUNG FRP UNLOCK - DFTPro Tarzı", 'info')
+        self.log("=" * 60, 'info')
         
-        if log_callback:
-            log_callback("ğŸ“± Samsung FRP Unlock baÅŸlatÄ±lÄ±yor...", 'info')
-        
-        # YÃ¶ntem 1: persist.prop FRP disable
-        if log_callback:
-            log_callback("YÃ¶ntem 1: persist.prop FRP disable...", 'info')
-        
-        persist_commands = [
-            'setprop ro.frp.pst 1',
-            'setprop persist.frp.pst 1',
-            'setprop ro.frp.disable 1',
-            'setprop persist.frp.disable 1'
-        ]
-        
-        for cmd in persist_commands:
-            success, output = self.adb.shell(cmd)
+        # Yöntem 1: persist FRP
+        self.log("\n[1/6] persist FRP yöntemi...", 'info')
+        for cmd in FRP_METHODS['samsung']['persist_frp']:
+            self.log(f"  → Komut: {cmd}", 'info')
+            success, output = self.adb.shell(cmd, device)
             if success:
-                results.append(('persist.prop', True))
-                if log_callback:
-                    log_callback(f'âœ“ {cmd}', 'success')
-                break
+                results.append(('persist FRP', True, cmd))
+                self.log(f"  ✓ Başarılı", 'success')
         
-        # YÃ¶ntem 2: Knox FRP temizleme
-        if log_callback:
-            log_callback("YÃ¶ntem 2: Knox FRP temizleme...", 'info')
-        
-        knox_commands = [
-            'setprop ro.knox.frp 0',
-            'setprop persist.knox.frp 0',
-            'rm /data/system/knox/knox_setup_complete'
-        ]
-        
-        for cmd in knox_commands:
-            success, output = self.adb.shell(cmd)
+        # Yöntem 2: Knox
+        self.log("\n[2/6] Knox yöntemi...", 'info')
+        for cmd in FRP_METHODS['samsung']['knox']:
+            self.log(f"  → Komut: {cmd}", 'info')
+            success, output = self.adb.shell(cmd, device)
             if success:
-                results.append(('Knox', True))
-                if log_callback:
-                    log_callback(f'âœ“ Knox FRP temizlendi', 'success')
-                break
+                results.append(('Knox', True, cmd))
+                self.log(f"  ✓ Başarılı", 'success')
         
-        # YÃ¶ntem 3: Google account temizleme
-        if log_callback:
-            log_callback("YÃ¶ntem 3: Google account temizleme...", 'info')
-        
-        account_commands = [
-            'rm /data/system/users/0/accounts.db',
-            'rm /data/system/users/0/accounts.db-shm',
-            'rm /data/system/users/0/accounts.db-wal',
-            'pm clear com.google.android.gms',
-            'pm clear com.google.android.gsf'
-        ]
-        
-        success_count = 0
-        for cmd in account_commands:
-            success, output = self.adb.shell(cmd)
+        # Yöntem 3: Accounts
+        self.log("\n[3/6] Accounts yöntemi...", 'info')
+        for cmd in FRP_METHODS['samsung']['accounts']:
+            self.log(f"  → Komut: {cmd}", 'info')
+            success, output = self.adb.shell(cmd, device)
             if success:
-                success_count += 1
+                results.append(('Accounts', True, cmd))
+                self.log(f"  ✓ Başarılı", 'success')
         
-        if success_count > 0:
-            results.append(('Account temizleme', True))
-            if log_callback:
-                log_callback(f'âœ“ {success_count} account dosyasÄ± temizlendi', 'success')
-        
-        # YÃ¶ntem 4: Setup wizard temizleme
-        if log_callback:
-            log_callback("YÃ¶ntem 4: Setup wizard temizleme...", 'info')
-        
-        wizard_commands = [
-            'rm /data/system/gms_setup_wizard.xml',
-            'rm /data/system/users/0/gms_setup_wizard.xml',
-            'rm /data/misc/sensors_settings/sensors_settings',
-            'am broadcast -a android.intent.action.FRP_COMPLETE'
-        ]
-        
-        success_count = 0
-        for cmd in wizard_commands:
-            success, output = self.adb.shell(cmd)
+        # Yöntem 4: GMS
+        self.log("\n[4/6] GMS yöntemi...", 'info')
+        for cmd in FRP_METHODS['samsung']['gms']:
+            self.log(f"  → Komut: {cmd}", 'info')
+            success, output = self.adb.shell(cmd, device)
             if success:
-                success_count += 1
+                results.append(('GMS', True, cmd))
+                self.log(f"  ✓ Başarılı", 'success')
         
-        if success_count > 0:
-            results.append(('Setup wizard', True))
-            if log_callback:
-                log_callback(f'âœ“ {success_count} setup wizard dosyasÄ± temizlendi', 'success')
-        
-        # YÃ¶ntem 5: Backup restore ayarlarÄ± temizleme
-        if log_callback:
-            log_callback("YÃ¶ntem 5: Backup restore temizleme...", 'info')
-        
-        backup_commands = [
-            'pm clear com.android.backupconfirm',
-            'rm /data/system/backup/backupctl.xml',
-            'setprop ro.backup.disable 1'
-        ]
-        
-        success_count = 0
-        for cmd in backup_commands:
-            success, output = self.adb.shell(cmd)
+        # Yöntem 5: Wizard
+        self.log("\n[5/6] Wizard yöntemi...", 'info')
+        for cmd in FRP_METHODS['samsung']['wizard']:
+            self.log(f"  → Komut: {cmd}", 'info')
+            success, output = self.adb.shell(cmd, device)
             if success:
-                success_count += 1
+                results.append(('Wizard', True, cmd))
+                self.log(f"  ✓ Başarılı", 'success')
         
-        if success_count > 0:
-            results.append(('Backup restore', True))
-            if log_callback:
-                log_callback(f'âœ“ Backup restore temizlendi', 'success')
-        
-        # YÃ¶ntem 6: Fastboot modunda FRP temizleme
-        if log_callback:
-            log_callback("YÃ¶ntem 6: Fastboot FRP temizleme...", 'info')
-        
-        fastboot_commands = [
-            'erase frp',
-            'flash frp frp.img'
-        ]
-        
-        for cmd in fastboot_commands:
-            success, output = self.adb.shell(cmd)
+        # Yöntem 6: Fastboot
+        self.log("\n[6/6] Fastboot yöntemi...", 'info')
+        self.adb.reboot('bootloader', device)
+        for cmd in FRP_METHODS['samsung']['fastboot']:
+            self.log(f"  → Komut: {cmd}", 'info')
+            success, output = self.fastboot.execute(cmd)
             if success:
-                results.append(('Fastboot FRP', True))
-                if log_callback:
-                    log_callback(f'âœ“ Fastboot FRP temizlendi', 'success')
-                break
+                results.append(('Fastboot', True, cmd))
+                self.log(f"  ✓ Başarılı", 'success')
         
-        # CihazÄ± yeniden baÅŸlat
-        if results:
-            if log_callback:
-                log_callback('ğŸ”„ Cihaz yeniden baÅŸlatÄ±lÄ±yor...', 'info')
-            self.adb.reboot()
+        self.adb.reboot('recovery', device)
         
-        success_count = sum(1 for _, s in results if s)
-        return success_count > 0, f"{success_count} yÃ¶ntem baÅŸarÄ±lÄ±"
+        success_count = sum(1 for _, s, _ in results if s)
+        self.log(f"\n{'=' * 60}", 'info')
+        self.log(f"✅ {success_count}/6 yöntem başarılı", 'success')
+        self.log(f"{'=' * 60}", 'info')
+        
+        return success_count > 0, f"{success_count} yöntem başarılı"
     
-    def unlock_frp_xiaomi(self, log_callback=None):
-        """Xiaomi FRP kilidini aÃ§ - TÃ¼m yÃ¶ntemler"""
+    def unlock_frp_xiaomi(self, device=None, log_callback=None):
         results = []
+        self.log("=" * 60, 'info')
+        self.log("🔴 XIAOMI FRP UNLOCK - DFTPro Tarzı", 'info')
+        self.log("=" * 60, 'info')
         
-        if log_callback:
-            log_callback("ğŸ”´ Xiaomi FRP Unlock baÅŸlatÄ±lÄ±yor...", 'info')
-        
-        # YÃ¶ntem 1: Mi Account FRP disable
-        if log_callback:
-            log_callback("YÃ¶ntem 1: Mi Account FRP disable...", 'info')
-        
-        mi_account_commands = [
-            'setprop ro.frp.disable 1',
-            'setprop persist.frp.disable 1',
-            'setprop ro.miui.frp.disable 1',
-            'setprop persist.miui.frp.disable 1'
-        ]
-        
-        for cmd in mi_account_commands:
-            success, output = self.adb.shell(cmd)
+        # Yöntem 1: Mi Account
+        self.log("\n[1/5] Mi Account yöntemi...", 'info')
+        for cmd in FRP_METHODS['xiaomi']['mi_account']:
+            self.log(f"  → Komut: {cmd}", 'info')
+            success, output = self.adb.shell(cmd, device)
             if success:
-                results.append(('Mi Account FRP', True))
-                if log_callback:
-                    log_callback(f'âœ“ Mi Account FRP disable', 'success')
-                break
+                results.append(('Mi Account', True, cmd))
+                self.log(f"  ✓ Başarılı", 'success')
         
-        # YÃ¶ntem 2: Mi Cloud temizleme
-        if log_callback:
-            log_callback("YÃ¶ntem 2: Mi Cloud temizleme...", 'info')
-        
-        mi_cloud_commands = [
-            'pm clear com.xiaomi.account',
-            'pm clear com.miui.cloudservice',
-            'pm clear com.miui.securitycenter',
-            'rm -r /data/data/com.xiaomi.account',
-            'rm -r /data/data/com.miui.cloudservice'
-        ]
-        
-        success_count = 0
-        for cmd in mi_cloud_commands:
-            success, output = self.adb.shell(cmd)
+        # Yöntem 2: Mi Cloud
+        self.log("\n[2/5] Mi Cloud yöntemi...", 'info')
+        for cmd in FRP_METHODS['xiaomi']['mi_cloud']:
+            self.log(f"  → Komut: {cmd}", 'info')
+            success, output = self.adb.shell(cmd, device)
             if success:
-                success_count += 1
+                results.append(('Mi Cloud', True, cmd))
+                self.log(f"  ✓ Başarılı", 'success')
         
-        if success_count > 0:
-            results.append(('Mi Cloud', True))
-            if log_callback:
-                log_callback(f'âœ“ {success_count} Mi Cloud dosyasÄ± temizlendi', 'success')
-        
-        # YÃ¶ntem 3: Google account temizleme
-        if log_callback:
-            log_callback("YÃ¶ntem 3: Google account temizleme...", 'info')
-        
-        google_commands = [
-            'rm /data/system/users/0/package.xml',
-            'rm /data/system/users/0/accounts.db',
-            'pm clear com.google.android.gms',
-            'pm clear com.google.android.gsf',
-            'pm clear com.android.vending'
-        ]
-        
-        success_count = 0
-        for cmd in google_commands:
-            success, output = self.adb.shell(cmd)
+        # Yöntem 3: Google
+        self.log("\n[3/5] Google yöntemi...", 'info')
+        for cmd in FRP_METHODS['xiaomi']['google']:
+            self.log(f"  → Komut: {cmd}", 'info')
+            success, output = self.adb.shell(cmd, device)
             if success:
-                success_count += 1
+                results.append(('Google', True, cmd))
+                self.log(f"  ✓ Başarılı", 'success')
         
-        if success_count > 0:
-            results.append(('Google account', True))
-            if log_callback:
-                log_callback(f'âœ“ {success_count} Google dosyasÄ± temizlendi', 'success')
-        
-        # YÃ¶ntem 4: Setup wizard temizleme
-        if log_callback:
-            log_callback("YÃ¶ntem 4: Setup wizard temizleme...", 'info')
-        
-        wizard_commands = [
-            'rm /data/system/gms_setup_wizard.xml',
-            'rm /data/system/users/0/gms_setup_wizard.xml',
-            'rm /data/misc/sensors_settings/sensors_settings',
-            'am broadcast -a android.intent.action.FRP_COMPLETE',
-            'am broadcast -a miui.intent.action.FRP_COMPLETE'
-        ]
-        
-        success_count = 0
-        for cmd in wizard_commands:
-            success, output = self.adb.shell(cmd)
+        # Yöntem 4: Wizard
+        self.log("\n[4/5] Wizard yöntemi...", 'info')
+        for cmd in FRP_METHODS['xiaomi']['wizard']:
+            self.log(f"  → Komut: {cmd}", 'info')
+            success, output = self.adb.shell(cmd, device)
             if success:
-                success_count += 1
+                results.append(('Wizard', True, cmd))
+                self.log(f"  ✓ Başarılı", 'success')
         
-        if success_count > 0:
-            results.append(('Setup wizard', True))
-            if log_callback:
-                log_callback(f'âœ“ {success_count} setup wizard dosyasÄ± temizlendi', 'success')
-        
-        # YÃ¶ntem 5: Mi Unlock token temizleme
-        if log_callback:
-            log_callback("YÃ¶ntem 5: Mi Unlock token temizleme...", 'info')
-        
-        unlock_commands = [
-            'rm /data/misc/locked_bootloader',
-            'rm /data/misc/xiaomi_unlock',
-            'setprop ro.bootloader.unlocked 1'
-        ]
-        
-        success_count = 0
-        for cmd in unlock_commands:
-            success, output = self.adb.shell(cmd)
+        # Yöntem 5: Fastboot
+        self.log("\n[5/5] Fastboot yöntemi...", 'info')
+        self.adb.reboot('bootloader', device)
+        for cmd in FRP_METHODS['xiaomi']['fastboot']:
+            self.log(f"  → Komut: {cmd}", 'info')
+            success, output = self.fastboot.execute(cmd)
             if success:
-                success_count += 1
+                results.append(('Fastboot', True, cmd))
+                self.log(f"  ✓ Başarılı", 'success')
         
-        if success_count > 0:
-            results.append(('Mi Unlock token', True))
-            if log_callback:
-                log_callback(f'âœ“ Mi Unlock token temizlendi', 'success')
+        self.adb.reboot('recovery', device)
         
-        # YÃ¶ntem 6: Fastboot modunda FRP temizleme
-        if log_callback:
-            log_callback("YÃ¶ntem 6: Fastboot FRP temizleme...", 'info')
+        success_count = sum(1 for _, s, _ in results if s)
+        self.log(f"\n{'=' * 60}", 'info')
+        self.log(f"✅ {success_count}/5 yöntem başarılı", 'success')
+        self.log(f"{'=' * 60}", 'info')
         
-        # Fastboot flash persist
-        fastboot_success, _ = self.adb.shell('reboot-bootloader')
-        if fastboot_success:
-            results.append(('Fastboot FRP', True))
-            if log_callback:
-                log_callback(f'âœ“ Fastboot moduna geÃ§ildi', 'success')
-        
-        # CihazÄ± yeniden baÅŸlat
-        if results:
-            if log_callback:
-                log_callback('ğŸ”„ Cihaz yeniden baÅŸlatÄ±lÄ±yor...', 'info')
-            self.adb.reboot()
-        
-        success_count = sum(1 for _, s in results if s)
-        return success_count > 0, f"{success_count} yÃ¶ntem baÅŸarÄ±lÄ±"
+        return success_count > 0, f"{success_count} yöntem başarılı"
     
-    def unlock_frp_generic(self, log_callback=None):
-        """Genel FRP kilidini aÃ§ - TÃ¼m markalar iÃ§in"""
+    def unlock_frp_generic(self, device=None, log_callback=None):
         results = []
+        self.log("=" * 60, 'info')
+        self.log("🌐 GENEL FRP UNLOCK - DFTPro Tarzı", 'info')
+        self.log("=" * 60, 'info')
         
-        if log_callback:
-            log_callback("ğŸŒ Genel FRP Unlock baÅŸlatÄ±lÄ±yor...", 'info')
-        
-        # YÃ¶ntem 1: Google Services temizleme
-        if log_callback:
-            log_callback("YÃ¶ntem 1: Google Services temizleme...", 'info')
-        
-        gms_commands = [
-            'pm clear com.google.android.gms',
-            'pm clear com.google.android.gsf',
-            'pm clear com.google.android.gms.setup',
-            'pm clear com.android.vending',
-            'pm wipe data com.google.android.gms'
-        ]
-        
-        success_count = 0
-        for cmd in gms_commands:
-            success, output = self.adb.shell(cmd)
+        # Yöntem 1: GMS
+        self.log("\n[1/5] GMS yöntemi...", 'info')
+        for cmd in FRP_METHODS['generic']['gms']:
+            self.log(f"  → Komut: {cmd}", 'info')
+            success, output = self.adb.shell(cmd, device)
             if success:
-                success_count += 1
+                results.append(('GMS', True, cmd))
+                self.log(f"  ✓ Başarılı", 'success')
         
-        if success_count > 0:
-            results.append(('Google Services', True))
-            if log_callback:
-                log_callback(f'âœ“ {success_count} Google service temizlendi', 'success')
-        
-        # YÃ¶ntem 2: Account database temizleme
-        if log_callback:
-            log_callback("YÃ¶ntem 2: Account database temizleme...", 'info')
-        
-        account_commands = [
-            'rm /data/system/users/0/accounts.db',
-            'rm /data/system/users/0/accounts.db-shm',
-            'rm /data/system/users/0/accounts.db-wal',
-            'rm /data/system/users/0/package.xml',
-            'rm /data/system/users/0/settings_db'
-        ]
-        
-        success_count = 0
-        for cmd in account_commands:
-            success, output = self.adb.shell(cmd)
+        # Yöntem 2: Accounts
+        self.log("\n[2/5] Accounts yöntemi...", 'info')
+        for cmd in FRP_METHODS['generic']['accounts']:
+            self.log(f"  → Komut: {cmd}", 'info')
+            success, output = self.adb.shell(cmd, device)
             if success:
-                success_count += 1
+                results.append(('Accounts', True, cmd))
+                self.log(f"  ✓ Başarılı", 'success')
         
-        if success_count > 0:
-            results.append(('Account database', True))
-            if log_callback:
-                log_callback(f'âœ“ {success_count} account dosyasÄ± temizlendi', 'success')
-        
-        # YÃ¶ntem 3: Setup wizard temizleme
-        if log_callback:
-            log_callback("YÃ¶ntem 3: Setup wizard temizleme...", 'info')
-        
-        wizard_commands = [
-            'rm /data/system/gms_setup_wizard.xml',
-            'rm /data/system/users/0/gms_setup_wizard.xml',
-            'rm /data/system/users/0/setup_wizard.xml',
-            'am broadcast -a android.intent.action.FRP_COMPLETE',
-            'am start -a android.intent.action.MAIN -n com.android.setupwizard/.SetupWizard'
-        ]
-        
-        success_count = 0
-        for cmd in wizard_commands:
-            success, output = self.adb.shell(cmd)
+        # Yöntem 3: Wizard
+        self.log("\n[3/5] Wizard yöntemi...", 'info')
+        for cmd in FRP_METHODS['generic']['wizard']:
+            self.log(f"  → Komut: {cmd}", 'info')
+            success, output = self.adb.shell(cmd, device)
             if success:
-                success_count += 1
+                results.append(('Wizard', True, cmd))
+                self.log(f"  ✓ Başarılı", 'success')
         
-        if success_count > 0:
-            results.append(('Setup wizard', True))
-            if log_callback:
-                log_callback(f'âœ“ {success_count} setup wizard dosyasÄ± temizlendi', 'success')
-        
-        # YÃ¶ntem 4: FRP properties temizleme
-        if log_callback:
-            log_callback("YÃ¶ntem 4: FRP properties temizleme...", 'info')
-        
-        frp_prop_commands = [
-            'setprop ro.frp.disable 1',
-            'setprop persist.frp.disable 1',
-            'setprop ro.frp.pst 1',
-            'setprop persist.frp.pst 1',
-            'setprop sys.frp.disable 1'
-        ]
-        
-        success_count = 0
-        for cmd in frp_prop_commands:
-            success, output = self.adb.shell(cmd)
+        # Yöntem 4: FRP Props
+        self.log("\n[4/5] FRP Props yöntemi...", 'info')
+        for cmd in FRP_METHODS['generic']['frp_props']:
+            self.log(f"  → Komut: {cmd}", 'info')
+            success, output = self.adb.shell(cmd, device)
             if success:
-                success_count += 1
+                results.append(('FRP Props', True, cmd))
+                self.log(f"  ✓ Başarılı", 'success')
         
-        if success_count > 0:
-            results.append(('FRP properties', True))
-            if log_callback:
-                log_callback(f'âœ“ {success_count} FRP property temizlendi', 'success')
-        
-        # YÃ¶ntem 5: Backup ayarlarÄ± temizleme
-        if log_callback:
-            log_callback("YÃ¶ntem 5: Backup ayarlarÄ± temizleme...", 'info')
-        
-        backup_commands = [
-            'pm clear com.android.backupconfirm',
-            'rm /data/system/backup/backupctl.xml',
-            'settings put secure backup_enabled 0',
-            'settings put secure backup_transport null'
-        ]
-        
-        success_count = 0
-        for cmd in backup_commands:
-            success, output = self.adb.shell(cmd)
+        # Yöntem 5: Sensors
+        self.log("\n[5/5] Sensors yöntemi...", 'info')
+        for cmd in FRP_METHODS['generic']['sensors']:
+            self.log(f"  → Komut: {cmd}", 'info')
+            success, output = self.adb.shell(cmd, device)
             if success:
-                success_count += 1
+                results.append(('Sensors', True, cmd))
+                self.log(f"  ✓ Başarılı", 'success')
         
-        if success_count > 0:
-            results.append(('Backup ayarlarÄ±', True))
-            if log_callback:
-                log_callback(f'âœ“ Backup ayarlarÄ± temizlendi', 'success')
+        success_count = sum(1 for _, s, _ in results if s)
+        self.log(f"\n{'=' * 60}", 'info')
+        self.log(f"✅ {success_count}/5 yöntem başarılı", 'success')
+        self.log(f"{'=' * 60}", 'info')
         
-        # YÃ¶ntem 6: Sensors settings temizleme
-        if log_callback:
-            log_callback("YÃ¶ntem 6: Sensors settings temizleme...", 'info')
-        
-        sensor_commands = [
-            'rm /data/misc/sensors_settings/sensors_settings',
-            'rm /data/misc/sensors_settings/sensors_settings_backup'
-        ]
-        
-        success_count = 0
-        for cmd in sensor_commands:
-            success, output = self.adb.shell(cmd)
-            if success:
-                success_count += 1
-        
-        if success_count > 0:
-            results.append(('Sensors settings', True))
-            if log_callback:
-                log_callback(f'âœ“ Sensors settings temizlendi', 'success')
-        
-        # CihazÄ± yeniden baÅŸlat
-        if results:
-            if log_callback:
-                log_callback('ğŸ”„ Cihaz yeniden baÅŸlatÄ±lÄ±yor...', 'info')
-            self.adb.reboot()
-        
-        success_count = sum(1 for _, s in results if s)
-        return success_count > 0, f"{success_count} yÃ¶ntem baÅŸarÄ±lÄ±"
-
-
-class NVRMEditor:
-    """NVRM dÃ¼zenleme iÃ§in sÄ±nÄ±f"""
-    
-    def __init__(self, adb):
-        self.adb = adb
-    
-    def read_nvrm(self, offset, size=32):
-        """NVRM oku"""
-        success, output = self.adb.shell(
-            f'cat /dev/block/mmcblk0p{offset} | head -c {size}'
-        )
-        return success, output
-    
-    def write_nvrm(self, offset, data):
-        """NVRM yaz"""
-        success, output = self.adb.shell(
-            f'echo -n "{data}" > /dev/block/mmcblk0p{offset}'
-        )
-        return success, output
-    
-    def backup_nvrm(self, backup_path):
-        """NVRM yedeÄŸi al"""
-        success, output = self.adb.shell(
-            f'dd if=/dev/block/mmcblk0p2 of=/sdcard/{backup_path} bs=512'
-        )
-        return success, output
-    
-    def restore_nvrm(self, backup_path):
-        """NVRM geri yÃ¼kle"""
-        success, output = self.adb.shell(
-            f'dd if=/sdcard/{backup_path} of=/dev/block/mmcblk0p2 bs=512'
-        )
-        return success, output
-
-
-class BloatwareRemover:
-    """Gereksiz uygulamalarÄ± kaldÄ±rma"""
-    
-    def __init__(self, adb):
-        self.adb = adb
-    
-    def get_installed_packages(self):
-        """YÃ¼klÃ¼ paketleri listele"""
-        success, output = self.adb.shell('pm list packages')
-        if success:
-            packages = []
-            for line in output.split('\n'):
-                if line.startswith('package:'):
-                    packages.append(line.replace('package:', ''))
-            return packages
-        return []
-    
-    def get_system_packages(self):
-        """Sistem paketlerini listele"""
-        success, output = self.adb.shell('pm list packages -s')
-        if success:
-            packages = []
-            for line in output.split('\n'):
-                if line.startswith('package:'):
-                    packages.append(line.replace('package:', ''))
-            return packages
-        return []
-    
-    def remove_package(self, package_name):
-        """Paket kaldÄ±r"""
-        success, output = self.adb.shell(
-            f'pm uninstall -k --user 0 {package_name}'
-        )
-        return success, output
-    
-    def remove_bloatware(self, packages):
-        """Birden fazla paket kaldÄ±r"""
-        results = {}
-        for package in packages:
-            success, output = self.remove_package(package)
-            results[package] = success
-        return results
-    
-    def get_common_bloatware(self):
-        """YaygÄ±n bloatware paketleri"""
-        return [
-            'com.facebook.katana',
-            'com.facebook.appmanager',
-            'com.facebook.system',
-            'com.facebook.services',
-            'com.instagram.android',
-            'com.twitter.android',
-            'com.amazon.mShop.android.shopping',
-            'com.netflix.mediaclient',
-            'com.spotify.music',
-            'com.microsoft.office.word',
-            'com.microsoft.office.excel',
-            'com.microsoft.office.powerpoint',
-            'com.samsung.android.game.gamehome',
-            'com.samsung.android.bixby.wakeup',
-            'com.samsung.android.bixby.agent',
-        ]
+        return success_count > 0, f"{success_count} yöntem başarılı"
 
 
 class IMEIFRPToolApp:
-    """Ana uygulama sÄ±nÄ±fÄ±"""
+    """Ana uygulama sınıfı - DFTPro tarzı GUI"""
     
     def __init__(self, root):
         self.root = root
-        self.root.title("IMEI Fix & FRP Unlock Tool v1.0")
-        self.root.geometry("900x700")
+        self.root.title("IMEI Fix & FRP Unlock Tool - Professional Edition v1.0")
+        self.root.geometry("1100x800")
         self.root.configure(bg=COLORS['bg'])
         
-        # Pencere kapatma olayÄ±
+        # Pencere kapatma olayı
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
         
-        # YardÄ±mcÄ± sÄ±nÄ±flarÄ± baÅŸlat
+        # Yardımcı sınıfları başlat
         self.adb = ADBHelper()
         self.fastboot = FastbootHelper()
-        self.edl = EDLHelper()
         
-        # UI oluÅŸtur
+        # UI oluştur
         self.create_ui()
         
-        # Log dosyasÄ±
+        # Log dosyası
         self.log_file = Path("imei_frp_tool.log")
+        
+        # Cihaz bilgisi
+        self.device_info = {}
     
     def create_ui(self):
-        """KullanÄ±cÄ± arayÃ¼zÃ¼nÃ¼ oluÅŸtur"""
+        """Kullanıcı arayüzünü oluştur - DFTPro tarzı"""
         # Ana frame
         main_frame = ttk.Frame(self.root, padding="10")
         main_frame.pack(fill=tk.BOTH, expand=True)
         
-        # BaÅŸlÄ±k
+        # Başlık - DFTPro tarzı
         title_frame = ttk.Frame(main_frame)
         title_frame.pack(fill=tk.X, pady=(0, 10))
         
         title_label = tk.Label(
             title_frame,
-            text="ğŸ”§ IMEI Fix & FRP Unlock Tool",
-            font=("Segoe UI", 18, "bold"),
+            text="🔧 IMEI Fix & FRP Unlock Tool",
+            font=("Segoe UI", 20, "bold"),
             bg=COLORS['bg'],
             fg=COLORS['header_fg']
         )
         title_label.pack(side=tk.LEFT)
         
-        # Durum gÃ¶stergesi
+        subtitle_label = tk.Label(
+            title_frame,
+            text="| Professional Edition - DFTPro Tarzı",
+            font=("Segoe UI", 12),
+            bg=COLORS['bg'],
+            fg=COLORS['info']
+        )
+        subtitle_label.pack(side=tk.LEFT, padx=(10, 0))
+        
+        # Durum göstergesi
         self.status_label = tk.Label(
             title_frame,
-            text="HazÄ±r",
-            font=("Segoe UI", 10),
+            text="Hazır",
+            font=("Segoe UI", 11, "bold"),
             bg=COLORS['bg'],
             fg=COLORS['info']
         )
         self.status_label.pack(side=tk.RIGHT)
         
+        # Cihaz bilgisi paneli
+        device_info_frame = ttk.LabelFrame(main_frame, text="📱 Cihaz Bilgisi", padding="10")
+        device_info_frame.pack(fill=tk.X, pady=(0, 10))
+        
+        # Cihaz bilgisi grid
+        self.device_info_labels = {}
+        info_fields = ['Model', 'Marka', 'Cihaz', 'Android', 'Baseband', 'Seri', 'IMEI', 'Root']
+        
+        for i, field in enumerate(info_fields):
+            label = tk.Label(
+                device_info_frame,
+                text=f"{field}:",
+                font=("Segoe UI", 10),
+                bg=COLORS['bg'],
+                fg=COLORS['fg'],
+                width=12,
+                anchor='e'
+            )
+            label.grid(row=i//4, column=i%4*2, sticky='e', padx=(0, 5), pady=2)
+            
+            value_label = tk.Label(
+                device_info_frame,
+                text="---",
+                font=("Segoe UI", 10, "bold"),
+                bg=COLORS['bg'],
+                fg=COLORS['info'],
+                width=25,
+                anchor='w'
+            )
+            value_label.grid(row=i//4, column=i%4*2+1, sticky='w', padx=(0, 10), pady=2)
+            
+            self.device_info_labels[field] = value_label
+        
+        # Yenile butonu
+        refresh_btn = ttk.Button(
+            device_info_frame,
+            text="🔄 Yenile",
+            command=self.refresh_device_info
+        )
+        refresh_btn.grid(row=2, column=8, padx=(20, 0))
+        
         # Notebook (sekme sistemi)
         self.notebook = ttk.Notebook(main_frame)
-        self.notebook.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
+        self.notebook.pack(fill=tk.BOTH, expand=True, pady=(10, 0))
         
         # Sekmeler
-        self.create_device_tab()
         self.create_imei_tab()
         self.create_frp_tab()
-        self.create_nvrm_tab()
-        self.create_bloatware_tab()
+        self.create_device_tab()
         self.create_log_tab()
         
         # Alt bilgi
         footer_frame = ttk.Frame(main_frame)
-        footer_frame.pack(fill=tk.X)
+        footer_frame.pack(fill=tk.X, pady=(10, 0))
         
         footer_label = tk.Label(
             footer_frame,
-            text="Â© 2025 IMEI Fix & FRP Tool | v1.0",
+            text="© 2027 IMEI Fix & FRP Tool - Professional Edition | v1.0 | DFTPro Tarzı",
             font=("Segoe UI", 9),
             bg=COLORS['bg'],
             fg='#888888'
         )
         footer_label.pack(side=tk.LEFT)
     
+    def create_imei_tab(self):
+        """IMEI sekmesi - DFTPro tarzı"""
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="🔢 IMEI Fix")
+        
+        # Sol panel - İşlemler
+        left_panel = ttk.Frame(tab)
+        left_panel.pack(side=tk.LEFT, fill=tk.Y, padx=(10, 5), pady=10)
+        
+        # Marka seçimi
+        brand_frame = ttk.LabelFrame(left_panel, text="Marka Seçin", padding="10")
+        brand_frame.pack(fill=tk.X, pady=(0, 10))
+        
+        self.brand_var = tk.StringVar(value="Samsung")
+        brands = list(SUPPORTED_DEVICES.keys())
+        
+        brand_combo = ttk.Combobox(
+            brand_frame,
+            textvariable=self.brand_var,
+            values=brands,
+            state='readonly',
+            width=20
+        )
+        brand_combo.pack(pady=5)
+        
+        # Model listesi
+        model_frame = ttk.LabelFrame(left_panel, text="Desteklenen Modeller", padding="10")
+        model_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
+        
+        self.model_text = scrolledtext.ScrolledText(
+            model_frame,
+            wrap=tk.WORD,
+            font=("Courier New", 9),
+            bg=COLORS['input_bg'],
+            fg=COLORS['fg'],
+            height=10,
+            width=30
+        )
+        self.model_text.pack()
+        
+        # IMEI giriş
+        imei_frame = ttk.LabelFrame(left_panel, text="IMEI Girişi", padding="10")
+        imei_frame.pack(fill=tk.X, pady=(10, 0))
+        
+        self.new_imei_var = tk.StringVar()
+        imei_entry = ttk.Entry(
+            imei_frame,
+            textvariable=self.new_imei_var,
+            font=("Courier New", 12),
+            width=25
+        )
+        imei_entry.pack(pady=5)
+        
+        # Butonlar
+        btn_frame = ttk.Frame(imei_frame)
+        btn_frame.pack(pady=5)
+        
+        ttk.Button(
+            btn_frame,
+            text="🎲 Rastgele",
+            command=self.generate_imei
+        ).pack(side=tk.LEFT, padx=(0, 5))
+        
+        ttk.Button(
+            btn_frame,
+            text="✓ Doğrula",
+            command=self.validate_imei
+        ).pack(side=tk.LEFT)
+        
+        # IMEI fix butonları
+        fix_frame = ttk.LabelFrame(left_panel, text="IMEI Fix İşlemleri", padding="10")
+        fix_frame.pack(fill=tk.X, pady=(10, 0))
+        
+        ttk.Button(
+            fix_frame,
+            text="📱 Samsung IMEI Fix",
+            command=lambda: self.fix_imei('samsung')
+        ).pack(fill=tk.X, pady=2)
+        
+        ttk.Button(
+            fix_frame,
+            text="🔴 Xiaomi IMEI Fix",
+            command=lambda: self.fix_imei('xiaomi')
+        ).pack(fill=tk.X, pady=2)
+        
+        ttk.Button(
+            fix_frame,
+            text="🔵 MediaTek IMEI Fix",
+            command=lambda: self.fix_imei('mediatek')
+        ).pack(fill=tk.X, pady=2)
+        
+        # Sağ panel - Log
+        right_panel = ttk.Frame(tab)
+        right_panel.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=(5, 10), pady=10)
+        
+        log_frame = ttk.LabelFrame(right_panel, text="📝 İşlem Logu", padding="10")
+        log_frame.pack(fill=tk.BOTH, expand=True)
+        
+        self.imei_log_text = scrolledtext.ScrolledText(
+            log_frame,
+            wrap=tk.WORD,
+            font=("Courier New", 10),
+            bg=COLORS['text_area_bg'],
+            fg=COLORS['text_area_fg'],
+            insertbackground=COLORS['text_area_fg']
+        )
+        self.imei_log_text.pack(fill=tk.BOTH, expand=True)
+    
+    def create_frp_tab(self):
+        """FRP sekmesi - DFTPro tarzı"""
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="🔓 FRP Unlock")
+        
+        # Sol panel - İşlemler
+        left_panel = ttk.Frame(tab)
+        left_panel.pack(side=tk.LEFT, fill=tk.Y, padx=(10, 5), pady=10)
+        
+        # FRP durumu
+        status_frame = ttk.LabelFrame(left_panel, text="FRP Durumu", padding="10")
+        status_frame.pack(fill=tk.X, pady=(0, 10))
+        
+        self.frp_status_labels = {}
+        status_fields = ['Samsung FRP', 'Samsung Knox', 'Xiaomi FRP', 'Xiaomi MIUI', 'Google Account']
+        
+        for i, field in enumerate(status_fields):
+            label = tk.Label(
+                status_frame,
+                text=f"{field}:",
+                font=("Segoe UI", 10),
+                bg=COLORS['bg'],
+                fg=COLORS['fg'],
+                width=15,
+                anchor='e'
+            )
+            label.pack(anchor='w', pady=2)
+            
+            value_label = tk.Label(
+                status_frame,
+                text="---",
+                font=("Segoe UI", 10, "bold"),
+                bg=COLORS['bg'],
+                fg=COLORS['warning'],
+                width=20
+            )
+            value_label.pack(anchor='w', pady=2)
+            
+            self.frp_status_labels[field] = value_label
+        
+        ttk.Button(
+            status_frame,
+            text="🔍 Durumu Kontrol Et",
+            command=self.check_frp_status
+        ).pack(pady=10)
+        
+        # FRP unlock butonları
+        unlock_frame = ttk.LabelFrame(left_panel, text="FRP Unlock İşlemleri", padding="10")
+        unlock_frame.pack(fill=tk.X, pady=(10, 0))
+        
+        ttk.Button(
+            unlock_frame,
+            text="📱 Samsung FRP Unlock",
+            command=lambda: self.unlock_frp('samsung')
+        ).pack(fill=tk.X, pady=5)
+        
+        ttk.Button(
+            unlock_frame,
+            text="🔴 Xiaomi FRP Unlock",
+            command=lambda: self.unlock_frp('xiaomi')
+        ).pack(fill=tk.X, pady=5)
+        
+        ttk.Button(
+            unlock_frame,
+            text="🌐 Genel FRP Unlock",
+            command=lambda: self.unlock_frp('generic')
+        ).pack(fill=tk.X, pady=5)
+        
+        # Sağ panel - Log
+        right_panel = ttk.Frame(tab)
+        right_panel.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=(5, 10), pady=10)
+        
+        log_frame = ttk.LabelFrame(right_panel, text="📝 İşlem Logu", padding="10")
+        log_frame.pack(fill=tk.BOTH, expand=True)
+        
+        self.frp_log_text = scrolledtext.ScrolledText(
+            log_frame,
+            wrap=tk.WORD,
+            font=("Courier New", 10),
+            bg=COLORS['text_area_bg'],
+            fg=COLORS['text_area_fg'],
+            insertbackground=COLORS['text_area_fg']
+        )
+        self.frp_log_text.pack(fill=tk.BOTH, expand=True)
+    
     def create_device_tab(self):
         """Cihaz sekmesi"""
         tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="ğŸ“± Cihaz")
+        self.notebook.add(tab, text="📱 Cihaz Bilgisi")
         
-        # Cihaz bilgileri
-        info_frame = ttk.LabelFrame(tab, text="Cihaz Bilgileri", padding="10")
-        info_frame.pack(fill=tk.X, pady=(0, 10))
+        info_frame = ttk.LabelFrame(tab, text="Detaylı Cihaz Bilgisi", padding="20")
+        info_frame.pack(fill=tk.BOTH, expand=True, padx=20, pady=20)
         
-        # BaÄŸlÄ± cihazlarÄ± listele
-        ttk.Button(
+        self.device_detail_text = scrolledtext.ScrolledText(
             info_frame,
-            text="ğŸ”„ CihazlarÄ± Yenile",
-            command=self.refresh_devices
-        ).pack(side=tk.LEFT, padx=(0, 10))
-        
-        # Cihaz seÃ§imi
-        self.device_var = tk.StringVar()
-        self.device_combo = ttk.Combobox(
-            info_frame,
-            textvariable=self.device_var,
-            state='readonly',
-            width=30
-        )
-        self.device_combo.pack(side=tk.LEFT, padx=(0, 10))
-        
-        # BaÄŸlantÄ± modu
-        self.connection_mode = tk.StringVar(value='adb')
-        
-        mode_frame = ttk.LabelFrame(tab, text="BaÄŸlantÄ± Modu", padding="10")
-        mode_frame.pack(fill=tk.X, pady=(0, 10))
-        
-        ttk.Radiobutton(
-            mode_frame,
-            text="ADB",
-            variable=self.connection_mode,
-            value='adb'
-        ).pack(side=tk.LEFT, padx=(0, 10))
-        
-        ttk.Radiobutton(
-            mode_frame,
-            text="Fastboot",
-            variable=self.connection_mode,
-            value='fastboot'
-        ).pack(side=tk.LEFT, padx=(0, 10))
-        
-        ttk.Radiobutton(
-            mode_frame,
-            text="EDL",
-            variable=self.connection_mode,
-            value='edl'
-        ).pack(side=tk.LEFT, padx=(0, 10))
-    
-    def create_imei_tab(self):
-        """IMEI sekmesi"""
-        tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="ğŸ”¢ IMEI Fix")
-        
-        # IMEI bilgileri
-        info_frame = ttk.LabelFrame(tab, text="Mevcut IMEI", padding="10")
-        info_frame.pack(fill=tk.X, pady=(0, 10))
-        
-        self.current_imei_label = tk.Label(
-            info_frame,
-            text="IMEI: ---",
-            font=("Courier New", 12),
-            bg=COLORS['bg'],
-            fg=COLORS['info']
-        )
-        self.current_imei_label.pack(pady=(0, 10))
-        
-        ttk.Button(
-            info_frame,
-            text="ğŸ“‹ IMEI Oku",
-            command=self.read_imei
-        ).pack()
-        
-        # Yeni IMEI
-        new_frame = ttk.LabelFrame(tab, text="Yeni IMEI", padding="10")
-        new_frame.pack(fill=tk.X, pady=(10, 0))
-        
-        self.new_imei_var = tk.StringVar()
-        ttk.Entry(
-            new_frame,
-            textvariable=self.new_imei_var,
-            font=("Courier New", 12),
-            width=30
-        ).pack(side=tk.LEFT, padx=(0, 10))
-        
-        ttk.Button(
-            new_frame,
-            text="ğŸ² Rastgele OluÅŸtur",
-            command=self.generate_imei
-        ).pack(side=tk.LEFT)
-        
-        # IMEI fix butonlarÄ±
-        fix_frame = ttk.LabelFrame(tab, text="IMEI Fix Ä°ÅŸlemleri", padding="10")
-        fix_frame.pack(fill=tk.X, pady=(10, 0))
-        
-        buttons_frame = ttk.Frame(fix_frame)
-        buttons_frame.pack()
-        
-        ttk.Button(
-            buttons_frame,
-            text="ğŸ“± Samsung IMEI Fix",
-            command=self.fix_imei_samsung
-        ).grid(row=0, column=0, padx=5, pady=5)
-        
-        ttk.Button(
-            buttons_frame,
-            text="ğŸ”´ Xiaomi IMEI Fix",
-            command=self.fix_imei_xiaomi
-        ).grid(row=0, column=1, padx=5, pady=5)
-        
-        ttk.Button(
-            buttons_frame,
-            text="ğŸ”µ MediaTek NVRM",
-            command=self.fix_imei_mediatek
-        ).grid(row=1, column=0, padx=5, pady=5)
-    
-    def create_frp_tab(self):
-        """FRP sekmesi"""
-        tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="ğŸ”“ FRP KÄ±rma")
-        
-        # FRP durumu
-        status_frame = ttk.LabelFrame(tab, text="FRP Durumu", padding="10")
-        status_frame.pack(fill=tk.X, pady=(0, 10))
-        
-        self.frp_status_label = tk.Label(
-            status_frame,
-            text="FRP Durumu: Kontrol edilmemiÅŸ",
-            font=("Segoe UI", 11),
-            bg=COLORS['bg'],
-            fg=COLORS['warning']
-        )
-        self.frp_status_label.pack(pady=(0, 10))
-        
-        ttk.Button(
-            status_frame,
-            text="ğŸ” FRP Durumunu Kontrol Et",
-            command=self.check_frp_status
-        ).pack()
-        
-        # FRP kilidi aÃ§ma
-        unlock_frame = ttk.LabelFrame(tab, text="FRP Kilidi AÃ§ma", padding="10")
-        unlock_frame.pack(fill=tk.X, pady=(10, 0))
-        
-        buttons_frame = ttk.Frame(unlock_frame)
-        buttons_frame.pack()
-        
-        ttk.Button(
-            buttons_frame,
-            text="ğŸ“± Samsung FRP Unlock",
-            command=self.unlock_frp_samsung
-        ).grid(row=0, column=0, padx=5, pady=5)
-        
-        ttk.Button(
-            buttons_frame,
-            text="ğŸ”´ Xiaomi FRP Unlock",
-            command=self.unlock_frp_xiaomi
-        ).grid(row=0, column=1, padx=5, pady=5)
-        
-        ttk.Button(
-            buttons_frame,
-            text="ğŸŒ Genel FRP Unlock",
-            command=self.unlock_frp_generic
-        ).grid(row=1, column=0, padx=5, pady=5)
-    
-    def create_nvrm_tab(self):
-        """NVRM sekmesi"""
-        tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="ğŸ’¾ NVRM DÃ¼zenleme")
-        
-        # NVRM iÅŸlemleri
-        operations_frame = ttk.LabelFrame(tab, text="NVRM Ä°ÅŸlemleri", padding="10")
-        operations_frame.pack(fill=tk.X, pady=(0, 10))
-        
-        buttons_frame = ttk.Frame(operations_frame)
-        buttons_frame.pack()
-        
-        ttk.Button(
-            buttons_frame,
-            text="ğŸ’¾ NVRM YedeÄŸi Al",
-            command=self.backup_nvrm
-        ).grid(row=0, column=0, padx=5, pady=5)
-        
-        ttk.Button(
-            buttons_frame,
-            text="ğŸ“‚ NVRM Geri YÃ¼kle",
-            command=self.restore_nvrm
-        ).grid(row=0, column=1, padx=5, pady=5)
-        
-        # NVRM offset
-        offset_frame = ttk.LabelFrame(tab, text="NVRM Offset", padding="10")
-        offset_frame.pack(fill=tk.X, pady=(10, 0))
-        
-        self.offset_var = tk.StringVar(value="0x6000")
-        ttk.Entry(
-            offset_frame,
-            textvariable=self.offset_var,
-            width=15
-        ).pack(side=tk.LEFT, padx=(0, 10))
-        
-        ttk.Button(
-            offset_frame,
-            text="ğŸ“– Oku",
-            command=self.read_nvrm
-        ).pack(side=tk.LEFT, padx=(0, 10))
-        
-        ttk.Button(
-            offset_frame,
-            text="âœï¸ Yaz",
-            command=self.write_nvrm
-        ).pack(side=tk.LEFT)
-    
-    def create_bloatware_tab(self):
-        """Bloatware sekmesi"""
-        tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="ğŸ—‘ï¸ Bloatware KaldÄ±rma")
-        
-        # Paket listesi
-        list_frame = ttk.LabelFrame(tab, text="YÃ¼klÃ¼ Paketler", padding="10")
-        list_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
-        
-        # Scrollable list
-        canvas = tk.Canvas(list_frame, bg=COLORS['bg'], highlightthickness=0)
-        scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=canvas.yview)
-        self.packlist_frame = ttk.Frame(canvas)
-        
-        self.packlist_frame.bind(
-            "<Configure>",
-            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
-        )
-        
-        canvas.create_window((0, 0), window=self.packlist_frame, anchor="nw")
-        canvas.configure(yscrollcommand=scrollbar.set)
-        
-        canvas.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
-        
-        # Bloatware paketleri
-        bloatware_frame = ttk.LabelFrame(tab, text="YaygÄ±n Bloatware", padding="10")
-        bloatware_frame.pack(fill=tk.X, pady=(10, 0))
-        
-        ttk.Button(
-            bloatware_frame,
-            text="ğŸ“¦ Paketleri Listele",
-            command=self.list_packages
-        ).pack(side=tk.LEFT, padx=(0, 10))
-        
-        ttk.Button(
-            bloatware_frame,
-            text="ğŸ—‘ï¸ Bloatware KaldÄ±r",
-            command=self.remove_bloatware
-        ).pack(side=tk.LEFT)
-    
-    def create_log_tab(self):
-        """Log sekmesi"""
-        tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="ğŸ“ Log")
-        
-        # Log alanÄ±
-        self.log_text = scrolledtext.ScrolledText(
-            tab,
             wrap=tk.WORD,
-            font=("Courier New", 10),
+            font=("Courier New", 11),
             bg=COLORS['input_bg'],
             fg=COLORS['fg'],
             insertbackground=COLORS['fg']
         )
+        self.device_detail_text.pack(fill=tk.BOTH, expand=True)
+        
+        # Yenile butonu
+        btn_frame = ttk.Frame(tab)
+        btn_frame.pack(pady=10)
+        
+        ttk.Button(
+            btn_frame,
+            text="🔄 Bilgileri Yenile",
+            command=self.refresh_device_info
+        ).pack()
+    
+    def create_log_tab(self):
+        """Log sekmesi"""
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="📝 Genel Log")
+        
+        # Log alanı
+        self.log_text = scrolledtext.ScrolledText(
+            tab,
+            wrap=tk.WORD,
+            font=("Courier New", 10),
+            bg=COLORS['text_area_bg'],
+            fg=COLORS['text_area_fg'],
+            insertbackground=COLORS['text_area_fg']
+        )
         self.log_text.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
         
-        # Log butonlarÄ±
+        # Log butonları
         button_frame = ttk.Frame(tab)
         button_frame.pack(fill=tk.X, padx=10, pady=(0, 10))
         
         ttk.Button(
             button_frame,
-            text="ğŸ—‘ï¸ Temizle",
+            text="🗑️ Temizle",
             command=self.clear_log
         ).pack(side=tk.LEFT, padx=(0, 10))
         
         ttk.Button(
             button_frame,
-            text="ğŸ’¾ Kaydet",
+            text="💾 Kaydet",
             command=self.save_log
         ).pack(side=tk.LEFT)
     
-    def log(self, message, level='info'):
-        """Log mesajÄ± ekle"""
+    def log(self, message, level='info', target=None):
+        """Log mesajı ekle"""
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         log_entry = f"[{timestamp}] [{level.upper()}] {message}\n"
         
-        self.log_text.insert(tk.END, log_entry)
-        self.log_text.see(tk.END)
+        # UI'ya ekle
+        if target == 'imei':
+            self.imei_log_text.insert(tk.END, log_entry)
+            self.imei_log_text.see(tk.END)
+        elif target == 'frp':
+            self.frp_log_text.insert(tk.END, log_entry)
+            self.frp_log_text.see(tk.END)
+        else:
+            self.log_text.insert(tk.END, log_entry)
+            self.log_text.see(tk.END)
         
-        # Dosyaya yaz
+        # Dosyaya yaz (UTF-8 encoding)
         with open(self.log_file, 'a', encoding='utf-8') as f:
             f.write(log_entry)
+        
+        # Durum güncelle
+        if level == 'success':
+            self.status_label.config(text="Başarılı ✓", fg=COLORS['success'])
+        elif level == 'error':
+            self.status_label.config(text="Hata ✗", fg=COLORS['error'])
+        elif level == 'warning':
+            self.status_label.config(text="Uyarı ⚠", fg=COLORS['warning'])
+        else:
+            self.status_label.config(text="İşlem yapılıyor...", fg=COLORS['info'])
     
-    def refresh_devices(self):
-        """CihazlarÄ± yenile"""
-        self.log("Cihazlar yenileniyor...", 'info')
+    def refresh_device_info(self):
+        """Cihaz bilgilerini yenile"""
+        self.log("Cihaz bilgileri yenileniyor...", 'info')
         
         devices = self.adb.get_devices()
         
         if devices:
-            self.device_combo['values'] = devices
-            self.device_combo.current(0)
-            self.log(f"{len(devices)} cihaz bulundu", 'success')
-            self.status_label.config(text=f"Cihaz BaÄŸlÄ±: {devices[0]}", fg=COLORS['success'])
+            device = devices[0]
+            self.device_info = self.adb.get_device_info(device)
+            
+            # UI güncelle
+            self.device_info_labels['Model'].config(text=self.device_info.get('model', '---'))
+            self.device_info_labels['Marka'].config(text=self.device_info.get('manufacturer', '---'))
+            self.device_info_labels['Cihaz'].config(text=self.device_info.get('device', '---'))
+            self.device_info_labels['Android'].config(text=self.device_info.get('android_version', '---'))
+            self.device_info_labels['Baseband'].config(text=self.device_info.get('baseband', '---'))
+            self.device_info_labels['Seri'].config(text=self.device_info.get('serial', '---'))
+            self.device_info_labels['IMEI'].config(text=self.device_info.get('imei', '---'))
+            self.device_info_labels['Root'].config(text='✓ Evet' if self.device_info.get('root') else '✗ Hayır')
+            
+            # Detaylı bilgi
+            detail_text = "=" * 60 + "\n"
+            detail_text += "DETAYLI CİHAZ BİLGİLERİ\n"
+            detail_text += "=" * 60 + "\n\n"
+            
+            for key, value in self.device_info.items():
+                detail_text += f"{key.upper():15}: {value}\n"
+            
+            self.device_detail_text.delete(1.0, tk.END)
+            self.device_detail_text.insert(tk.END, detail_text)
+            
+            self.log(f"Cihaz bulundu: {self.device_info.get('model', 'Unknown')}", 'success')
+            self.status_label.config(text=f"Cihaz Bağlı: {device}", fg=COLORS['success'])
         else:
-            self.device_combo['values'] = []
-            self.log("BaÄŸlÄ± cihaz bulunamadÄ±", 'error')
-            self.status_label.config(text="Cihaz BaÄŸlÄ± DeÄŸil", fg=COLORS['error'])
-    
-    def read_imei(self):
-        """IMEI oku"""
-        self.log("IMEI okunuyor...", 'info')
-        
-        imei = self.get_imei()
-        
-        if imei:
-            self.current_imei_label.config(text=f"IMEI: {imei}", fg=COLORS['success'])
-            self.log(f"IMEI: {imei}", 'success')
-        else:
-            self.current_imei_label.config(text="IMEI: BulunamadÄ±", fg=COLORS['error'])
-            self.log("IMEI bulunamadÄ±", 'error')
+            self.log("Bağlı cihaz bulunamadı", 'error')
+            self.status_label.config(text="Cihaz Bağlı Değil", fg=COLORS['error'])
     
     def generate_imei(self):
-        """Rastgele IMEI oluÅŸtur"""
-        # IMEIManager kullanarak geÃ§erli IMEI oluÅŸtur
-        imei_manager = IMEIManager(self.adb, self.fastboot)
+        """Rastgele IMEI oluştur"""
+        imei_manager = IMEIManager(self.adb, self.fastboot, lambda m, l: self.log(m, l, 'imei'))
         imei = imei_manager.generate_valid_imei()
         self.new_imei_var.set(imei)
-        self.log(f"ğŸ² Rastgele IMEI oluÅŸturuldu: {imei}", 'success')
+        self.log(f"🎲 Rastgele IMEI oluşturuldu: {imei}", 'success', 'imei')
     
-    def fix_imei_samsung(self):
-        """Samsung IMEI fix"""
+    def validate_imei(self):
+        """IMEI doğrula"""
+        imei = self.new_imei_var.get()
+        if not imei:
+            messagebox.showwarning("Uyarı", "Lütfen IMEI girin")
+            return
+        
+        imei_manager = IMEIManager(self.adb, self.fastboot, lambda m, l: self.log(m, l, 'imei'))
+        valid, message = imei_manager.validate_imei(imei)
+        
+        if valid:
+            self.log(f"✓ IMEI geçerli: {imei}", 'success', 'imei')
+            messagebox.showinfo("Başarılı", f"IMEI geçerli!\n{imei}")
+        else:
+            self.log(f"✗ IMEI geçersiz: {message}", 'error', 'imei')
+            messagebox.showerror("Hata", f"IMEI geçersiz!\n{message}")
+    
+    def fix_imei(self, brand):
+        """IMEI fix işlemi"""
         new_imei = self.new_imei_var.get()
         if not new_imei:
-            messagebox.showwarning("UyarÄ±", "LÃ¼tfen yeni IMEI girin")
+            messagebox.showwarning("Uyarı", "Lütfen yeni IMEI girin")
             return
         
-        # IMEI uzunluÄŸunu kontrol et
-        if len(new_imei) != 15 or not new_imei.isdigit():
-            messagebox.showerror("Hata", "IMEI 15 haneli sayÄ± olmalÄ±dÄ±r!")
+        # IMEI doğrula
+        imei_manager = IMEIManager(self.adb, self.fastboot, lambda m, l: self.log(m, l, 'imei'))
+        valid, message = imei_manager.validate_imei(new_imei)
+        
+        if not valid:
+            self.log(f"IMEI geçersiz: {message}", 'error', 'imei')
+            messagebox.showerror("Hata", f"IMEI geçersiz!\n{message}")
             return
         
-        self.log("="*50, 'info')
-        self.log("ğŸ“± SAMSUNG IMEI FIX BAÅLATILIYOR", 'info')
-        self.log("="*50, 'info')
+        # Cihaz kontrolü
+        devices = self.adb.get_devices()
+        if not devices:
+            messagebox.showerror("Hata", "Bağlı cihaz bulunamadı!")
+            return
         
-        # IMEIManager oluÅŸtur
-        imei_manager = IMEIManager(self.adb, self.fastboot)
+        device = devices[0]
         
-        # IMEI fix iÅŸlemini baÅŸlat
-        success, message = imei_manager.fix_imei_samsung(new_imei, self.log)
+        # IMEI fix işlemi
+        if brand == 'samsung':
+            success, message = imei_manager.fix_imei_samsung(new_imei, device, lambda m, l: self.log(m, l, 'imei'))
+        elif brand == 'xiaomi':
+            success, message = imei_manager.fix_imei_xiaomi(new_imei, device, lambda m, l: self.log(m, l, 'imei'))
+        elif brand == 'mediatek':
+            success, message = imei_manager.fix_imei_mediatek(new_imei, device, lambda m, l: self.log(m, l, 'imei'))
         
         if success:
-            self.log(f"âœ… Samsung IMEI fix baÅŸarÄ±lÄ±: {message}", 'success')
-            messagebox.showinfo("BaÅŸarÄ±lÄ±", f"Samsung IMEI Fix TamamlandÄ±!\n{message}")
+            messagebox.showinfo("Başarılı", f"IMEI Fix Tamamlandı!\n{message}")
         else:
-            self.log("âŒ Samsung IMEI fix baÅŸarÄ±sÄ±z", 'error')
-            messagebox.showerror("Hata", "Samsung IMEI Fix baÅŸarÄ±sÄ±z oldu!")
-        
-        self.log("="*50, 'info')
+            messagebox.showerror("Hata", "IMEI Fix başarısız oldu!")
     
-    def fix_imei_xiaomi(self):
-        """Xiaomi IMEI fix"""
-        new_imei = self.new_imei_var.get()
-        if not new_imei:
-            messagebox.showwarning("UyarÄ±", "LÃ¼tfen yeni IMEI girin")
-            return
-        
-        # IMEI uzunluÄŸunu kontrol et
-        if len(new_imei) != 15 or not new_imei.isdigit():
-            messagebox.showerror("Hata", "IMEI 15 haneli sayÄ± olmalÄ±dÄ±r!")
-            return
-        
-        self.log("="*50, 'info')
-        self.log("ğŸ”´ XIAOMI IMEI FIX BAÅLATILIYOR", 'info')
-        self.log("="*50, 'info')
-        
-        # IMEIManager oluÅŸtur
-        imei_manager = IMEIManager(self.adb, self.fastboot)
-        
-        # IMEI fix iÅŸlemini baÅŸlat
-        success, message = imei_manager.fix_imei_xiaomi(new_imei, self.log)
-        
-        if success:
-            self.log(f"âœ… Xiaomi IMEI fix baÅŸarÄ±lÄ±: {message}", 'success')
-            messagebox.showinfo("BaÅŸarÄ±lÄ±", f"Xiaomi IMEI Fix TamamlandÄ±!\n{message}")
-        else:
-            self.log("âŒ Xiaomi IMEI fix baÅŸarÄ±sÄ±z", 'error')
-            messagebox.showerror("Hata", "Xiaomi IMEI Fix baÅŸarÄ±sÄ±z oldu!")
-        
-        self.log("="*50, 'info')
-    
-    def fix_imei_mediatek(self):
-        """MediaTek NVRM"""
-        new_imei = self.new_imei_var.get()
-        if not new_imei:
-            messagebox.showwarning("UyarÄ±", "LÃ¼tfen yeni IMEI girin")
-            return
-        
-        self.log("="*50, 'info')
-        self.log("ğŸ”µ MEDIATEK NVRM IMEI FIX BAÅLATILIYOR", 'info')
-        self.log("="*50, 'info')
-        
-        # MediaTek iÃ§in NVRM offset bilgisi
-        self.log("MediaTek NVRM Offset Bilgileri:", 'info')
-        self.log("- NVRM BaÅŸlangÄ±Ã§: 0x6000", 'info')
-        self.log("- IMEI1 Offset: 0x6000", 'info')
-        self.log("- IMEI2 Offset: 0x6010", 'info')
-        self.log("- SP Flash Tool kullanmanÄ±z Ã¶nerilir", 'warning')
-        
-        # Basit NVRM yazma denemesi
-        imei_manager = IMEIManager(self.adb, self.fastboot)
-        success, message = imei_manager.fix_imei_mt65xx(new_imei)
-        
-        if success:
-            self.log(f"âœ… MediaTek NVRM iÅŸlemi tamamlandÄ±", 'success')
-            messagebox.showinfo("TamamlandÄ±", "MediaTek NVRM iÅŸlemi tamamlandÄ±!\nSP Flash Tool ile devam edebilirsiniz.")
-        else:
-            self.log("âŒ MediaTek NVRM iÅŸlemi baÅŸarÄ±sÄ±z", 'error')
-        
-        self.log("="*50, 'info')
-        
     def check_frp_status(self):
         """FRP durumunu kontrol et"""
-        self.log("="*50, 'info')
-        self.log("ğŸ” FRP DURUMU KONTROL EDÄ°LÄ°YOR", 'info')
-        self.log("="*50, 'info')
+        self.log("FRP durumu kontrol ediliyor...", 'info', 'frp')
         
-        frp_unlocker = FRPUnlocker(self.adb)
+        frp_unlocker = FRPUnlocker(self.adb, self.fastboot, lambda m, l: self.log(m, l, 'frp'))
         status = frp_unlocker.check_frp_status()
         
-        self.log("FRP Durum Bilgisi:", 'info')
+        # UI güncelle
+        self.frp_status_labels['Samsung FRP'].config(text=status.get('samsung_frp', '---'))
+        self.frp_status_labels['Samsung Knox'].config(text=status.get('samsung_knox', '---'))
+        self.frp_status_labels['Xiaomi FRP'].config(text=status.get('xiaomi_frp', '---'))
+        self.frp_status_labels['Xiaomi MIUI'].config(text=status.get('xiaomi_miui', '---'))
+        self.frp_status_labels['Google Account'].config(text=status.get('google_account', '---'))
         
-        if status['samsung']:
-            self.log(f"âœ“ Samsung FRP: {status['samsung']}", 'success')
-        else:
-            self.log("âœ— Samsung FRP: Bilinmiyor", 'warning')
-        
-        if status['xiaomi']:
-            self.log(f"âœ“ Xiaomi FRP: {status['xiaomi']}", 'success')
-        else:
-            self.log("âœ— Xiaomi FRP: Bilinmiyor", 'warning')
-        
-        self.log("="*50, 'info')
+        self.log("FRP durumu kontrol edildi", 'success', 'frp')
     
-    def unlock_frp_samsung(self):
-        """Samsung FRP unlock"""
-        self.log("="*50, 'info')
-        self.log("ğŸ“± SAMSUNG FRP UNLOCK BAÅLATILIYOR", 'info')
-        self.log("="*50, 'info')
+    def unlock_frp(self, brand):
+        """FRP unlock işlemi"""
+        # Cihaz kontrolü
+        devices = self.adb.get_devices()
+        if not devices:
+            messagebox.showerror("Hata", "Bağlı cihaz bulunamadı!")
+            return
         
-        frp_unlocker = FRPUnlocker(self.adb)
+        device = devices[0]
         
-        # FRP unlock iÅŸlemini baÅŸlat
-        success, message = frp_unlocker.unlock_frp_samsung(self.log)
+        # FRP unlock işlemi
+        frp_unlocker = FRPUnlocker(self.adb, self.fastboot, lambda m, l: self.log(m, l, 'frp'))
+        
+        if brand == 'samsung':
+            success, message = frp_unlocker.unlock_frp_samsung(device, lambda m, l: self.log(m, l, 'frp'))
+        elif brand == 'xiaomi':
+            success, message = frp_unlocker.unlock_frp_xiaomi(device, lambda m, l: self.log(m, l, 'frp'))
+        elif brand == 'generic':
+            success, message = frp_unlocker.unlock_frp_generic(device, lambda m, l: self.log(m, l, 'frp'))
         
         if success:
-            self.log(f"âœ… Samsung FRP Unlock baÅŸarÄ±lÄ±: {message}", 'success')
-            messagebox.showinfo("BaÅŸarÄ±lÄ±", f"Samsung FRP Unlock TamamlandÄ±!\n{message}\n\nCihaz yeniden baÅŸlatÄ±lÄ±yor...")
+            messagebox.showinfo("Başarılı", f"FRP Unlock Tamamlandı!\n{message}\n\nCihaz yeniden başlatılıyor...")
         else:
-            self.log("âŒ Samsung FRP Unlock baÅŸarÄ±sÄ±z", 'error')
-            messagebox.showerror("Hata", "Samsung FRP Unlock baÅŸarÄ±sÄ±z oldu!")
-        
-        self.log("="*50, 'info')
+            messagebox.showerror("Hata", "FRP Unlock başarısız oldu!")
     
-    def unlock_frp_xiaomi(self):
-        """Xiaomi FRP unlock"""
-        self.log("="*50, 'info')
-        self.log("ğŸ”´ XIAOMI FRP UNLOCK BAÅLATILIYOR", 'info')
-        self.log("="*50, 'info')
-        
-        frp_unlocker = FRPUnlocker(self.adb)
-        
-        # FRP unlock iÅŸlemini baÅŸlat
-        success, message = frp_unlocker.unlock_frp_xiaomi(self.log)
-        
-        if success:
-            self.log(f"âœ… Xiaomi FRP Unlock baÅŸarÄ±lÄ±: {message}", 'success')
-            messagebox.showinfo("BaÅŸarÄ±lÄ±", f"Xiaomi FRP Unlock TamamlandÄ±!\n{message}\n\nCihaz yeniden baÅŸlatÄ±lÄ±yor...")
-        else:
-            self.log("âŒ Xiaomi FRP Unlock baÅŸarÄ±sÄ±z", 'error')
-            messagebox.showerror("Hata", "Xiaomi FRP Unlock baÅŸarÄ±sÄ±z oldu!")
-        
-        self.log("="*50, 'info')
-    
-    def unlock_frp_generic(self):
-        """Genel FRP unlock"""
-        self.log("="*50, 'info')
-        self.log("ğŸŒ GENEL FRP UNLOCK BAÅLATILIYOR", 'info')
-        self.log("="*50, 'info')
-        
-        frp_unlocker = FRPUnlocker(self.adb)
-        
-        # FRP unlock iÅŸlemini baÅŸlat
-        success, message = frp_unlocker.unlock_frp_generic(self.log)
-        
-        if success:
-            self.log(f"âœ… Genel FRP Unlock baÅŸarÄ±lÄ±: {message}", 'success')
-            messagebox.showinfo("BaÅŸarÄ±lÄ±", f"Genel FRP Unlock TamamlandÄ±!\n{message}\n\nCihaz yeniden baÅŸlatÄ±lÄ±yor...")
-        else:
-            self.log("âŒ Genel FRP Unlock baÅŸarÄ±sÄ±z", 'error')
-            messagebox.showerror("Hata", "Genel FRP Unlock baÅŸarÄ±sÄ±z oldu!")
-        
-        self.log("="*50, 'info')
-        
-    def backup_nvrm(self):
-        """NVRM yedeÄŸi al"""
-        self.log("NVRM yedeÄŸi alÄ±nÄ±yor...", 'info')
-        # Ä°ÅŸlem
-        
-    def restore_nvrm(self):
-        """NVRM geri yÃ¼kle"""
-        self.log("NVRM geri yÃ¼kleniyor...", 'info')
-        # Ä°ÅŸlem
-        
-    def read_nvrm(self):
-        """NVRM oku"""
-        self.log("NVRM okunuyor...", 'info')
-        # Ä°ÅŸlem
-        
-    def write_nvrm(self):
-        """NVRM yaz"""
-        self.log("NVRM yazÄ±lÄ±yor...", 'info')
-        # Ä°ÅŸlem
-        
-    def list_packages(self):
-        """Paketleri listele"""
-        self.log("Paketler listeleniyor...", 'info')
-        # Ä°ÅŸlem
-        
-    def remove_bloatware(self):
-        """Bloatware kaldÄ±r"""
-        self.log("Bloatware kaldÄ±rÄ±lÄ±yor...", 'info')
-        # Ä°ÅŸlem
-        
     def clear_log(self):
         """Log'u temizle"""
         self.log_text.delete(1.0, tk.END)
+        self.imei_log_text.delete(1.0, tk.END)
+        self.frp_log_text.delete(1.0, tk.END)
         self.log("Log temizlendi", 'info')
     
     def save_log(self):
@@ -1633,8 +1558,8 @@ class IMEIFRPToolApp:
     
     def on_closing(self):
         """Pencere kapatma"""
-        if messagebox.askokcancel("Ã‡Ä±kÄ±ÅŸ", "Uygulamadan Ã§Ä±kmak istiyor musunuz?"):
-            self.log("Uygulama kapatÄ±lÄ±yor...", 'info')
+        if messagebox.askokcancel("Çıkış", "Uygulamadan çıkmak istiyor musunuz?"):
+            self.log("Uygulama kapatılıyor...", 'info')
             self.root.destroy()
 
 
@@ -1647,3 +1572,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
