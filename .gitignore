@@ -49,3 +49,10 @@ dist/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Runtime config and local repair artifacts
+config.json
+IMEI-Repair-Backup/
+_shots/
+_*.py
+_notes*.md
