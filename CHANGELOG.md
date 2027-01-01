@@ -52,9 +52,31 @@ All notable changes to this project are documented in this file.
   - FRP properties cleanup
   - Sensors settings cleanup
 
+#### IMEI Repair (One-Click)
+- Dedicated **IMEI Repair** tab with device profile detection
+- **Xiaomi Mi Note 10 (tucana)** profile (Qualcomm SM7150)
+- Generic Qualcomm and MediaTek profiles for all supported brands
+- One-click repair flow:
+  1. Device verification (codename check, e.g. `ro.product.device == tucana`)
+  2. Root / ADB access check
+  3. Partition backup via `dd` (`modemst1`, `modemst2`, `fsg`, `fsc`, `persist` / `nvram`, `nvdata`, `protect1`, `protect2`)
+  4. Diag mode enable (`setprop sys.usb.config diag,adb`)
+  5. QCN backup / partition fallback
+  6. EDL 9008 mode (`adb reboot edl`) + QFIL auto-launch for QCN import
+- Repair tools:
+  - Enable Diag Mode
+  - Backup Partitions (modemst/persist)
+  - Backup QCN / EFS
+  - Restore From Backup (root `dd` or fastboot flash)
+  - Erase modemst1/modemst2 (fastboot)
+  - EDL 9008 + Import QCN (QFIL)
+  - Network Fix (APN/data/radio reset)
+  - Charging Fix (battery stats reset)
+- IMEI validation (Luhn) before repair
+
 #### User Interface
 - Modern dark theme (DFTPro/Chimera style)
-- Tabbed structure (IMEI Fix, FRP Unlock, Device Info, Log)
+- Tabbed structure (IMEI Fix, FRP Unlock, IMEI Repair, Device Info, Log)
 - Real-time log system
 - Detailed command logging
 - Progress indicators
@@ -72,8 +94,10 @@ All notable changes to this project are documented in this file.
 - Fixed invalid escape sequence errors
 - Fixed connection_mode attribute error
 - Fixed run.bat file path error
+- Fixed unescaped `&` in run.bat echo line
 - Fixed UTF-8 BOM encoding issue
 - Fixed Turkish character encoding on GitHub
+- Fixed Luhn generation parity in `generate_valid_imei` (generated IMEIs now pass Luhn validation)
 
 ### Packaging
 - requirements.txt
