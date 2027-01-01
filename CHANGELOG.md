@@ -18,8 +18,12 @@ All notable changes to this project are documented in this file.
   (`*_nvram__*.zip`, e.g. Ruby/Obsidian backups): extracts only the whitelisted
   NV images and writes them to matching partitions; `vbmeta`/firmware entries are ignored
 - MTK profile partition list corrected to the real by-name set used by those zips
+- **Check Phone Read/Write Access** reports shell/root/TWRP state and resolves every
+  NV partition path, clearly warning when a locked non-rooted device blocks raw `dd`
 - Note: the 1319-byte `devPubKeyModulus_*.bin` files in third-party tool folders are
-  authorization artifacts, not IMEI storage; the actual IMEI data is in the NVRAM images
+  authorization artifacts (server/CPID), not IMEI storage; the actual IMEI data is in
+  the NVRAM images. The app reads/writes those images when root/TWRP/BROM access exists,
+  but cannot mint the proprietary CPID authorization itself
 
 ### Device Profiles
 - **Redmi Note 13 Pro 5G / POCO X6 5G (`garnet`, SM7435 / HyperOS)** profile added
