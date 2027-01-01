@@ -95,6 +95,7 @@ TR = {
     "backup critical imei data": "Kritik IMEI Verisini Yedekle",
     "write restore critical backup": "Kritik Yedeği Yaz / Geri Yükle",
     "flash nvram zip mtk reference backups": "NVRAM .zip Yaz (MTK yedekleri)",
+    "check phone read write access": "Telefon Okuma/Yazma Erişimini Kontrol Et",
     "tucana mi note 10 verified": "Tucana / Mi Note 10 · Doğrulanmış",
     "base qcn auto detected from d mi note10 or browse":
         "Baz QCN (D:\\MiNote10 klasöründen otomatik veya göz at):",
