@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 >nul
 echo ========================================
-echo   IMEI Fix & FRP Unlock Tool v1.0
+echo   IMEI Fix ^& FRP Unlock Tool v1.0
 echo ========================================
 echo.
 
