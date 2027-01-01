@@ -2619,6 +2619,49 @@ class RepairManager:
         self.log("No allowed NVRAM partitions were written.", 'error')
         return False
 
+    def check_nv_access(self, profile, device=None):
+        """Report whether raw NV partition read/write is possible on the device."""
+        report = {'device': device, 'shell_uid': '?', 'root': False,
+                  'shell_root': False, 'twrp': False, 'parts': [], 'verdict': 'NO_DEVICE'}
+        if not device:
+            devs = self.adb.get_devices()
+            if not devs:
+                return report
+            device = devs[0]
+            report['device'] = device
+
+        ok, out = self.adb.shell('id', device, timeout=10)
+        m = re.search(r'uid=(\d+)', out or '')
+        report['shell_uid'] = m.group(1) if m else '?'
+        report['shell_root'] = (report['shell_uid'] == '0')
+
+        ok, out = self.adb.shell('su -c id', device, timeout=15)
+        report['root'] = bool(ok and 'uid=0' in (out or ''))
+
+        # TWRP recovery adbd typically runs as uid 0 and exposes the partitions.
+        if report['shell_root']:
+            report['twrp'] = True
+
+        parts, _ = self.critical_targets(profile)
+        for part in parts:
+            ok, out = self.adb.shell(
+                f'readlink -f /dev/block/by-name/{part} 2>/dev/null; '
+                f'ls /dev/block/by-name/{part} 2>/dev/null', device, timeout=10)
+            text = (out or '').strip()
+            first = text.splitlines()[0].strip() if text else ''
+            exists = bool(first) and 'No such' not in first and 'Permission' not in first
+            report['parts'].append({
+                'name': part,
+                'path': first if first.startswith('/') else f'/dev/block/by-name/{part}',
+                'exists': exists,
+            })
+
+        if report['root'] or report['shell_root']:
+            report['verdict'] = 'READY_ROOT'
+        else:
+            report['verdict'] = 'NEEDS_ACCESS'
+        return report
+
     def erase_modemst(self):
         """Reboot to fastboot and erase modemst1/modemst2 (resets IMEI cache)."""
         self.log("Rebooting to fastboot...", 'info')
@@ -4011,6 +4054,8 @@ class IMEIFRPToolApp:
                    command=self.critical_restore).pack(fill=tk.X, pady=2)
         ttk.Button(cb, text="📦  Flash NVRAM .zip (MTK reference backups)",
                    command=self.critical_restore_zip).pack(fill=tk.X, pady=2)
+        ttk.Button(cb, text="🔎  Check Phone Read/Write Access",
+                   command=self.critical_check_access).pack(fill=tk.X, pady=(6, 2))
 
         c5, b5 = self._card(left, "Backups", "📁")
         c5.pack(fill=tk.X)
@@ -5478,6 +5523,48 @@ class IMEIFRPToolApp:
                          "Restore failed. See the Repair Log.")
             return ok, "critical restore"
         self.run_task("Critical IMEI restore", task)
+
+    def critical_check_access(self):
+        def task():
+            devs = self.adb.get_devices()
+            if not devs:
+                self._ui(messagebox.showerror, "No Device",
+                         "Connect the phone with USB debugging / TWRP recovery.")
+                return False, "no device"
+            dev = devs[0]
+            _k, profile, cn, _s = self.repair_manager.detect_profile(dev)
+            rep = self.repair_manager.check_nv_access(profile, dev)
+
+            self.log(f"NV access check — device: {cn or dev}", 'info', 'repair')
+            self.log(f"  shell uid={rep['shell_uid']} | su root={rep['root']} | "
+                     f"recovery/root-shell={rep['shell_root']}", 'info', 'repair')
+            found = 0
+            for p in rep['parts']:
+                mark = 'OK' if p['exists'] else '--'
+                if p['exists']:
+                    found += 1
+                self.log(f"  [{mark}] {p['name']:<10} -> {p['path']}",
+                         'success' if p['exists'] else 'warning', 'repair')
+            self.log(f"  partitions visible: {found}/{len(rep['parts'])}", 'info', 'repair')
+
+            if rep['verdict'] == 'READY_ROOT':
+                self._ui(messagebox.showinfo, "Read/Write Ready",
+                         f"Root/TWRP access available.\n{found}/{len(rep['parts'])} NV "
+                         "partitions resolved.\n\nBackup Critical reads them; Restore / "
+                         "Flash NVRAM zip writes them.")
+                return True, "ready"
+            self._ui(messagebox.showwarning, "Raw NV Access Blocked",
+                     "ADB shell is NOT root and no TWRP/root shell was found.\n\n"
+                     "Raw nvram/nvdata/protect read-write needs ONE of:\n"
+                     " • Root via Magisk (unlocked bootloader)\n"
+                     " • Boot TWRP recovery (fastboot boot twrp.img)\n"
+                     " • MediaTek BROM/Preloader route (mtkclient / SP Flash Tool / Maui Meta)\n\n"
+                     "On a bootloader-LOCKED, non-rooted phone the shop's CPID/server tool "
+                     "uses its own privileged exploit — plain ADB cannot dd these partitions.\n"
+                     "You can still back up files readable without root, but partition images "
+                     "will be skipped.")
+            return False, "needs access"
+        self.run_task("NV access check", task)
 
     def critical_restore_zip(self):
         path = filedialog.askopenfilename(
