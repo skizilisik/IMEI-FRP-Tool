@@ -2,7 +2,8 @@
 
 Professional IMEI fix and FRP unlock tool in the style of DFTPro and Chimera.
 
-![Version](https://img.shields.io/badge/version-1.1.0-blue)
+![Version](https://img.shields.io/badge/version-1.2.0-blue)
+![Language](https://img.shields.io/badge/language-EN%20%7C%20TR-green)
 ![Python](https://img.shields.io/badge/python-3.8+-green)
 ![Platform](https://img.shields.io/badge/platform-Windows-red)
 ![License](https://img.shields.io/badge/license-MIT-blue)
@@ -41,6 +42,23 @@ Professional IMEI fix and FRP unlock tool in the style of DFTPro and Chimera.
   - Network Fix (APN / data / radio reset)
   - Charging Fix (battery stats reset)
 - QFIL (Qualcomm QPST) is auto-detected and launched when installed
+
+### Built-in QCN Editor & Direct Diag IMEI Write
+- **No external QCN editor needed**: the app parses QPST QCN (OLE) NV streams,
+  shows every IMEI with its SIM array (main / SIM_1 / SIM_2) and creates a patched copy
+- The patcher is byte-for-byte equivalent to the reference `msy.qcn` "new generation"
+  method (verified MD5); supports **single / dual IMEI** and **SIM1-only / SIM2-only / both** targets
+- **Direct Diag NV550 read/write** over the Diag COM port with HDLC/CRC-16 and optional SPC —
+  no QPST required for the single IMEI NV operation on permissive firmware
+- Full QCN backup/restore is driven through QPST's COM automation when installed, with QFIL fallback
+
+### Language
+- **English / Türkçe** switch in the footer; preference is saved in `config.json`
+
+### Tucana Verified Flow
+- Dedicated card for **Xiaomi Mi Note 10 (tucana)** reproducing the verified
+  TWRP + Magisk + Diag + QCN + Zero-NV + QPST workflow, with auto-detection of
+  local TWRP/Magisk/QCN files and a 14-step guide
 
 ### Mode Guidance & Safety
 - Every sensitive action shows a **step-by-step Mode Guide** before running:
