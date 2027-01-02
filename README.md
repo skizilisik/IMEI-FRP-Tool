@@ -60,10 +60,10 @@ Professional IMEI fix and FRP unlock tool in the style of DFTPro and Chimera.
   TWRP + Magisk + Diag + QCN + Zero-NV + QPST workflow, with auto-detection of
   local TWRP/Magisk/QCN files and a 14-step guide
 
-### Newer HyperOS Devices (e.g. Redmi Note 13 Pro 5G `garnet`)
-- Detected as **Limited / Secure**: HyperOS Board-ID/RSA gating means free software-only IMEI change is usually blocked
-- The app supports Diag dial-code guidance (`*#*#73694364#*#*`), QCN/partition backup and restoring the device's **own** QCN/modemst backup
-- On a locked bootloader do **not** erase EFS/modemst (can bootloop); the scene IMEI-change route needs a Board-ID resistor mod + authorized/DFT NV tool — see the in-app **garnet guide**
+### Partition Manager
+- New **Partition Manager** tab: browse `/dev/block/by-name` (path + size) over ADB/TWRP or `fastboot getvar all`
+- Read/backup partitions to `.img`, write raw images back, or erase — with boot-chain/GPT partitions blocked from destructive actions and double confirmation
+- Per-partition command log
 
 ### Mode Guidance & Safety
 - Every sensitive action shows a **step-by-step Mode Guide** before running:
