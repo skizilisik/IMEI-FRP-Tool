@@ -8,7 +8,23 @@ runtime translator).
 """
 
 TR = {
+    # Home / Flow hub
+    "phone repair center": "Telefon Onarım Merkezi",
+    "choose a job the app detects the phone and guides the full flow with real commands and backups":
+        "Bir iş seçin. Uygulama telefonu algılar; gerçek komutlar ve yedeklerle tüm akışı adım adım yönetir.",
+    "no device checked yet": "Henüz cihaz kontrol edilmedi.",
+    "check phone": "Telefonu Kontrol Et",
+    "imei repair": "IMEI Onarımı",
+    "frp unlock": "FRP Kaldırma",
+    "backup partitions": "Yedekleme & Bölümler",
+    "start imei wizard": "IMEI Sihirbazını Başlat",
+    "open frp center": "FRP Merkezini Aç",
+    "open partition manager": "Bölüm Yöneticisini Aç",
+    "quick imei:": "Hızlı IMEI:",
+    "use in wizard": "Sihirbazda Kullan",
+
     # Tabs
+    "home": "Ana Sayfa",
     "connect": "Bağlan",
     "imei fix": "IMEI Onarımı",
     "frp unlock": "FRP Kaldırma",
