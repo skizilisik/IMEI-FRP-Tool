@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.4.1] - 2027-01-02
+
+### UI polish & Simplified Tucana flow
+- Notebook tabs restyled as flat, equal-aligned segmented pills: removed the clam gray borders and the selected-tab vertical offset; the active tab is now a solid blue pill so it reads clearly as the selected/raised tab.
+- Repair tab opens with a single **🚀 ONE-CLICK Quick Repair** box (mode + current IMEI, new IMEI entry, progress and status). The previous dense Tucana manual controls are collapsed under **▸ Advanced manual steps**.
+- Quick Repair orchestrates: device/profile check → critical EFS/NV backup → QCN patch (SIM2 layout) → Diag enable → QPST restore when available, with explicit confirmation for the destructive stages.
+- EN/TR switch moved to the top header.
+- Expanded Turkish coverage across Home cards, Repair tools, FRP panel and all IMEI Wizard method/step titles (250+ translation keys); newly rendered Wizard content is translated automatically.
+
+### Samsung Exynos
+- `samsung_exynos` profile (`efs`, `cpefs`, `sec_efs`) + EFS Backup/Restore actions and a dedicated Wizard method (continued from 1.3.2).
+
 ## [1.4.0] - 2027-01-02
 
 ### New simplified Home / Flow hub
