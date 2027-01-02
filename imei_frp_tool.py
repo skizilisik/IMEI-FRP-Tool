@@ -166,31 +166,116 @@ def make_scroll_column(parent, width=330):
     return outer, inner, canvas
 
 
+# Global registry of scrollable canvases (one per side panel / wizard column).
+# A single application-wide wheel dispatcher routes events to the canvas under
+# the pointer — this avoids per-widget recursive bindings that miss dynamically
+# created cards and cause stuck/jumpy scrolling.
+SCROLL_CANVASES = []
+
+
 def bind_column_wheel(outer, canvas):
-    """Bind mouse-wheel scrolling to every widget inside a scroll column.
+    """Register a scroll column for the global wheel / middle-drag dispatcher."""
+    if canvas not in SCROLL_CANVASES:
+        SCROLL_CANVASES.append(canvas)
+    canvas._wheel_acc = 0.0
 
-    Text widgets keep their own native scrolling.
-    """
-    def _all_children(widget):
-        result = []
-        for child in widget.winfo_children():
-            result.append(child)
-            result.extend(_all_children(child))
-        return result
 
-    def _on_wheel(event):
-        widget = event.widget
-        if isinstance(widget, tk.Text):
-            return  # let the text area scroll itself
-        if isinstance(widget, ttk.Combobox):
-            return
+def _widget_or_ancestor_class(widget, class_name):
+    w = widget
+    while w is not None:
         try:
-            canvas.yview_scroll(int(-event.delta / 120), 'units')
+            if w.winfo_class() == class_name:
+                return w
+        except Exception:
+            return None
+        w = getattr(w, 'master', None)
+    return None
+
+
+def _scroll_canvas_under_pointer(root, x_root, y_root):
+    try:
+        w = root.winfo_containing(x_root, y_root)
+    except Exception:
+        return None, None
+    if w is None:
+        return None, None
+    # Let real multi-line text areas scroll natively.
+    if _widget_or_ancestor_class(w, 'Text') is not None:
+        return None, w
+    cur = w
+    while cur is not None:
+        if cur in SCROLL_CANVASES:
+            return cur, w
+        cur = getattr(cur, 'master', None)
+    return None, w
+
+
+def setup_global_scrolling(root):
+    """Install the single wheel + middle-button drag-pan handlers app-wide."""
+    drag = {'active': False, 'y': 0, 'acc': 0.0, 'canvas': None}
+
+    def on_wheel(event):
+        canvas, _w = _scroll_canvas_under_pointer(root, event.x_root, event.y_root)
+        if canvas is None:
+            return  # Text/log widgets handle themselves
+        try:
+            canvas._wheel_acc = getattr(canvas, '_wheel_acc', 0.0) - event.delta / 120.0
+            steps = int(canvas._wheel_acc)
+            if steps != 0:
+                canvas.yview_scroll(steps * 3, 'units')
+                canvas._wheel_acc -= steps
+            return 'break'
+        except Exception:
+            return None
+
+    def on_mid_press(event):
+        canvas, _w = _scroll_canvas_under_pointer(root, event.x_root, event.y_root)
+        if canvas is None:
+            return
+        drag.update(active=True, y=event.y_root, acc=0.0, canvas=canvas)
+        try:
+            canvas.configure(cursor='fleur')
         except Exception:
             pass
 
-    for widget in [outer] + _all_children(outer):
-        widget.bind('<MouseWheel>', _on_wheel)
+    def on_mid_motion(event):
+        if not drag['active'] or drag['canvas'] is None:
+            return
+        dy = event.y_root - drag['y']
+        drag['y'] = event.y_root
+        try:
+            # Content pixel distance -> canvas units approximation via frac.
+            top, bottom = drag['canvas'].yview()
+            region = drag['canvas'].bbox('all')
+            if region and region[3] > 0:
+                frac = dy / max(region[3], 1)
+                drag['canvas'].yview_moveto(max(0.0, top - frac * 1.4))
+        except Exception:
+            pass
+
+    def on_mid_release(_event):
+        if drag['canvas'] is not None:
+            try:
+                drag['canvas'].configure(cursor='')
+            except Exception:
+                pass
+        drag.update(active=False, canvas=None)
+
+    root.bind_all('<MouseWheel>', on_wheel, add='+')
+    root.bind_all('<ButtonPress-2>', on_mid_press, add='+')
+    root.bind_all('<B2-Motion>', on_mid_motion, add='+')
+    root.bind_all('<ButtonRelease-2>', on_mid_release, add='+')
+
+
+def scroll_widget_into_view(canvas, widget):
+    """Scroll a registered column so `widget`'s top is near the viewport top."""
+    try:
+        canvas.update_idletasks()
+        inner = canvas.winfo_children()[0]
+        wy = widget.winfo_rooty() - inner.winfo_rooty()
+        canvas.yview_moveto(max(0.0, (wy - 8) / max(inner.winfo_height(), 1)))
+    except Exception:
+        pass
 
 
 def setup_modern_style(root):
@@ -628,6 +713,19 @@ DEVICE_PROFILES = {
                   'EFS/modemst (System destroyed/bootloop). Scene IMEI method needs a '
                   'board resistor (Board ID P0.1/P1) mod plus DFT/authorized NV or auth EDL. '
                   'The safe free route is restoring your OWN QCN/modemst backup.')
+    },
+    'samsung_exynos': {
+        'name': 'Samsung (Exynos)',
+        'brand': 'Samsung',
+        'chipset': 'exynos',
+        'soc': 'Exynos / Shannon modem',
+        # Real Samsung EFS/NV areas observed on Exynos devices:
+        # efs = AP EFS, cpefs = CP/modem EFS, sec_efs = secure EFS
+        'partitions': ['efs', 'cpefs', 'sec_efs'],
+        'imei_method': 'efs_restore',
+        'notes': ('Exynos has no Qualcomm QCN/modemst. IMEI/NV live in the EFS partitions; '
+                  'the practical free repair is restoring a known-good EFS backup with root/TWRP. '
+                  'Knox ties EFS to the board — foreign EFS may be rejected.')
     },
     'samsung_qualcomm': {
         'name': 'Samsung (Qualcomm)',
@@ -2216,6 +2314,9 @@ class RepairManager:
         profile_key = None
         if codename in DEVICE_PROFILES:
             profile_key = codename
+        elif manufacturer.lower() == 'samsung' and (
+                'exynos' in soc_l or 's5e' in soc_l or 'universal' in soc_l):
+            profile_key = 'samsung_exynos'
         elif ('mt' in soc_l and soc_l[:2] == 'mt') or 'mediatek' in soc_l or 'helio' in soc_l or 'dimensity' in soc_l:
             profile_key = 'xiaomi_mtk' if manufacturer.lower() == 'xiaomi' else 'generic_mtk'
         elif 'qualcomm' in soc_l or 'snapdragon' in soc_l or soc_l.startswith('sm') or 'msm' in soc_l:
@@ -3279,6 +3380,28 @@ finally { try { if ($app) { $app.Quit() } } catch {} }
 
 IMEI_WIZARD_METHODS = [
     {
+        'id': 'samsung_efs',
+        'title': 'Samsung Exynos · EFS Backup / Restore',
+        'icon': '📘',
+        'applies': 'Samsung Exynos · Root/TWRP',
+        'risk': 'medium-high',
+        'summary': 'Exynos Samsung has no QCN. IMEI/NV live in efs, cpefs and sec_efs. '
+                   'Back up EFS while healthy; restore the SAME device EFS after IMEI loss.',
+        'prereq': 'Root (Magisk) or TWRP recovery · verified boot green/locked is fine with TWRP boot',
+        'steps': [
+            ('Check root / partition access', 'Confirm uid=0 and that efs/cpefs/sec_efs resolve under /dev/block/by-name.',
+             [('🔎 Check Access', 'check_access')]),
+            ('Back up Samsung EFS', 'Reads efs, cpefs, sec_efs via dd, saves timestamped images + manifest. Copy the folder off the PC.',
+             [('💾 Backup EFS', 'efs_backup')]),
+            ('If IMEI is lost after flash', 'Boot rooted Android or TWRP again; choose the matching efs_* backup folder.',
+             []),
+            ('Restore EFS to phone', 'Writes the three EFS images back with dd. Never use another phone’s EFS.',
+             [('♻ Restore EFS', 'efs_restore')]),
+            ('Reboot & verify', 'Check *#06# and network; if still missing, NV/calibration may need a Samsung-authorized Exynos repair service.',
+             [('✔ Verify IMEI', 'verify')]),
+        ],
+    },
+    {
         'id': 'qc_nv',
         'title': 'Qualcomm NV Method (Diag Direct)',
         'icon': '📡',
@@ -3404,9 +3527,32 @@ IMEI_WIZARD_METHODS = [
 class IMEIFRPToolApp:
     """Modern card-based GUI with mode guidance and safety gates."""
 
-    APP_VERSION = "v1.3.1"
+    APP_VERSION = "v1.3.2"
 
     GUIDES = {
+        'samsung_exynos': {
+            'title': 'Samsung Exynos · EFS Backup / Restore',
+            'icon': '📘',
+            'badge': 'Exynos · Root/TWRP dd · No QCN',
+            'intro': ('Exynos Samsung phones do NOT use Qualcomm QCN/modemst partitions. '
+                      'IMEI, radio calibration and NV data live in the EFS areas '
+                      '(efs, cpefs, sec_efs). The reliable free workflow is: back up EFS while the '
+                      'phone is healthy/rooted, then restore the SAME device EFS after corruption.'),
+            'steps': [
+                '1. Confirm root/TWRP: this needs uid=0 shell. Use Check Read/Write Access below.',
+                '2. Tap "Back Up Samsung EFS" — the app reads efs, cpefs and sec_efs with dd and saves timestamped .img files plus a manifest.',
+                '3. Copy the backup folder off the PC. EFS is unique per board and Knox-protected.',
+                '4. If IMEI is lost after a flash: root/boot TWRP again and tap "Restore Samsung EFS", choose the backup folder.',
+                '5. Reboot, check *#06# and network. If EFS restore does not recover it, the NV/calibration may need a Samsung service/credit Exynos repair tool.',
+            ],
+            'warn': [
+                ('error', 'Do NOT restore another phone’s EFS: Knox/board binding can cause no-service or boot issues.'),
+                ('warning', 'On locked non-rooted Exynos Samsung, raw EFS read/write is blocked — the app cannot bypass Knox.'),
+                ('info', 'Third-party Exynos IMEI tools use proprietary NV/diag exploits; this app only uses standard dd partition backup/restore.'),
+            ],
+            'ack': 'This EFS backup belongs to this exact phone.',
+            'auto': None,
+        },
         'garnet_flow': {
             'title': 'Redmi Note 13 Pro 5G (garnet) — Realistic Repair Guide',
             'icon': '📱',
@@ -3833,6 +3979,7 @@ class IMEIFRPToolApp:
         self.repair_profile_labels = {}
 
         self.create_ui()
+        setup_global_scrolling(self.root)
         self.apply_language()
         self.root.after(120, self._drain_logs)
         threading.Thread(target=self._monitor_loop, daemon=True).start()
@@ -3925,14 +4072,6 @@ class IMEIFRPToolApp:
                       "Changing IMEI may be illegal in your country.",
                  bg=COLORS['bg'], fg=COLORS['muted'],
                  font=("Segoe UI", 8)).pack(side=tk.LEFT)
-        lang_box = tk.Frame(footer, bg=COLORS['bg'])
-        lang_box.pack(side=tk.RIGHT, padx=(0, 12))
-        tk.Label(lang_box, text="Language:", bg=COLORS['bg'],
-                 fg=COLORS['muted'], font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT, padx=(0, 4))
-        for code, label in [('en', 'EN'), ('tr', 'TR')]:
-            ttk.Radiobutton(lang_box, text=label, value=code,
-                            variable=self.lang_var,
-                            command=self.set_language).pack(side=tk.LEFT, padx=2)
         tk.Label(footer, text=self.APP_VERSION, bg=COLORS['bg'],
                  fg=COLORS['muted'], font=("Segoe UI", 8, "bold")).pack(side=tk.RIGHT)
 
@@ -3958,6 +4097,13 @@ class IMEIFRPToolApp:
 
         right = tk.Frame(card, bg=COLORS['card'])
         right.pack(side=tk.RIGHT, padx=14)
+
+        lang_row = tk.Frame(right, bg=COLORS['card'])
+        lang_row.pack(side=tk.TOP, fill=tk.X, pady=(0, 6))
+        for code, label in [('en', 'EN'), ('tr', 'TR')]:
+            ttk.Radiobutton(lang_row, text=label, value=code,
+                            variable=self.lang_var, command=self.set_language
+                            ).pack(side=tk.RIGHT, padx=(4, 0))
 
         self.progress = ttk.Progressbar(right, mode='indeterminate', length=130)
         self.progress.pack(side=tk.TOP, pady=(0, 8))
@@ -4848,6 +4994,8 @@ class IMEIFRPToolApp:
             'check_access': self.critical_check_access,
             'nvram_zip': self.critical_restore_zip,
             'critical_restore': self.critical_restore,
+            'efs_backup': self.samsung_efs_backup,
+            'efs_restore': self.samsung_efs_restore,
         }
         fn = table.get(key)
         if fn:
@@ -6508,6 +6656,95 @@ class IMEIFRPToolApp:
                      "will be skipped.")
             return False, "needs access"
         self.run_task("NV access check", task)
+
+    def samsung_efs_backup(self):
+        def task():
+            devs = self.adb.get_devices()
+            if not devs:
+                self._ui(messagebox.showerror, "No Device",
+                         "Connect the rooted/TWRP Samsung phone.")
+                return False, "no device"
+            dev = devs[0]
+            _k, profile, codename, _s = self.repair_manager.detect_profile(dev)
+            parts = (profile or {}).get('partitions') or ['efs', 'cpefs', 'sec_efs']
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            folder = self.repair_manager.backup_dir / f"efs_{codename or 'samsung'}_{stamp}"
+            folder.mkdir(parents=True, exist_ok=True)
+
+            saved = []
+            for part in parts:
+                self.log(f"Reading Samsung EFS partition: {part}", 'cmd', 'repair')
+                img = self.repair_manager.read_partition(part, dev, folder)
+                if img:
+                    saved.append((part, img))
+                    self.log(f"Saved {part} -> {img.name}", 'success', 'repair')
+                else:
+                    self.log(f"Could not read {part} (root/TWRP required).", 'warning', 'repair')
+
+            if not saved:
+                self._ui(messagebox.showerror, "EFS Backup",
+                         "No EFS partition could be read.\nRoot (Magisk) or TWRP is required for dd.")
+                return False, "efs backup failed"
+
+            manifest = folder / "EFS_MANIFEST.txt"
+            manifest.write_text(
+                f"Samsung EFS backup\nDevice: {codename}\nDate: {stamp}\n" +
+                "\n".join(f"{p}\t{img.name}\t{img.stat().st_size} bytes" for p, img in saved),
+                encoding="utf-8")
+            self._ui(messagebox.showinfo, "EFS Backup Complete",
+                     f"{len(saved)} EFS partition(s) saved to:\n{folder}\n\nKeep this folder safe.")
+            return True, str(folder)
+        self.run_task("Samsung EFS backup", task)
+
+    def samsung_efs_restore(self):
+        candidates = sorted(
+            [p for p in self.repair_manager.backup_dir.glob("efs_*") if p.is_dir()],
+            reverse=True)
+        folder = None
+        if candidates and messagebox.askyesno(
+                "Restore Samsung EFS",
+                f"Restore the latest EFS backup?\n\n{candidates[0].name}\n\n"
+                "Yes = latest · No = choose another folder"):
+            folder = candidates[0]
+        else:
+            chosen = filedialog.askdirectory(
+                title="Select an efs_* EFS backup folder",
+                initialdir=str(self.repair_manager.backup_dir))
+            if chosen:
+                folder = Path(chosen)
+        if not folder:
+            return
+        if not messagebox.askyesno(
+                "Confirm EFS Restore",
+                f"Write EFS images from:\n{folder}\n\nto THIS Samsung phone?\n\n"
+                "Only restore EFS that belongs to this exact device."):
+            return
+
+        def task():
+            devs = self.adb.get_devices()
+            if not devs:
+                self._ui(messagebox.showerror, "No Device", "Connect the rooted/TWRP Samsung phone.")
+                return False, "no device"
+            dev = devs[0]
+            ok_any = False
+            for part in ['efs', 'cpefs', 'sec_efs']:
+                imgs = sorted(folder.glob(f"{part}_*.img"))
+                if not imgs:
+                    continue
+                self.log(f"Restoring {part} <- {imgs[-1].name}", 'cmd', 'repair')
+                if self.repair_manager.write_partition(part, imgs[-1], dev):
+                    ok_any = True
+                    self.log(f"Restored {part}", 'success', 'repair')
+                else:
+                    self.log(f"Failed to restore {part}", 'error', 'repair')
+            if ok_any:
+                self._ui(messagebox.showinfo, "EFS Restore",
+                         "EFS written. Reboot and check *#06# / network.")
+            else:
+                self._ui(messagebox.showerror, "EFS Restore",
+                         "No matching EFS images were written.")
+            return ok_any, "efs restore"
+        self.run_task("Samsung EFS restore", task)
 
     def critical_restore_zip(self):
         path = filedialog.askopenfilename(
