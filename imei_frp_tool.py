@@ -13,6 +13,7 @@ import queue
 import shutil
 import zipfile
 import tempfile
+import webbrowser
 import subprocess
 import threading
 import time
@@ -3544,7 +3545,7 @@ IMEI_WIZARD_METHODS = [
 class IMEIFRPToolApp:
     """Modern card-based GUI with mode guidance and safety gates."""
 
-    APP_VERSION = "v1.4.1"
+    APP_VERSION = "v1.4.2"
 
     GUIDES = {
         'samsung_exynos': {
@@ -4279,7 +4280,7 @@ class IMEIFRPToolApp:
             "Read the real lock state, then use the method matching ADB / Fastboot / Download / EDL mode.",
             ["One-click security-state diagnosis", "ADB cleanup (authorized)",
              "Fastboot FRP erase (unlocked BL)", "Odin / EDL guidance for locked Samsung"],
-            "Open FRP Center", self.home_go_frp, (COLORS['warning_soft'], COLORS['warning']))
+            "Start FRP Wizard", self.frp_wizard_start, (COLORS['warning_soft'], COLORS['warning']))
 
         flow_card(
             2, "💾", "Backup & Partitions",
@@ -4556,6 +4557,13 @@ class IMEIFRPToolApp:
         outer, left, canvas = make_scroll_column(tab, width=372)
         outer.grid(row=0, column=0, sticky='nsew', padx=(12, 6), pady=12)
         bind_column_wheel(outer, canvas)
+
+        hero = tk.Button(left, text="🧭  FRP REMOVE WIZARD  (Simple)",
+                         command=self.frp_wizard_start,
+                         bg=COLORS['accent'], fg='#ffffff', relief='flat',
+                         activebackground=COLORS['accent_hover'], activeforeground='#ffffff',
+                         font=("Segoe UI", 11, "bold"), cursor='hand2', padx=10, pady=11)
+        hero.pack(fill=tk.X, pady=(0, 10))
 
         # ---- Security / FRP state panel ----
         c1, b1 = self._card(left, "FRP / Security State", "🛡")
@@ -6376,6 +6384,250 @@ class IMEIFRPToolApp:
             "• For Xiaomi/Qualcomm, prefer the QCN/FRP partition route in the IMEI Repair tab when "
             "bootloader/root access exists.\n\n"
             "Wrong firehose files can hard-brick the device.")
+
+    def frp_wizard_start(self):
+        """4uKey-style simplified FRP flow: detect mode -> one recommended action."""
+        win = tk.Toplevel(self.root)
+        win.title("FRP Remove Wizard")
+        win.configure(bg=COLORS['bg'])
+        win.transient(self.root)
+        win.grab_set()
+        w, h = 600, 620
+        win.geometry(f"{w}x{h}+{max(40, self.root.winfo_rootx() + 80)}+{max(30, self.root.winfo_rooty() + 50)}")
+
+        tk.Label(win, text="🔓  FRP Remove — Guided Wizard", bg=COLORS['bg'],
+                 fg=COLORS['header_fg'], font=("Segoe UI", 15, "bold")
+                 ).pack(anchor='w', padx=20, pady=(18, 2))
+        tk.Label(win, text="The app detects the connection mode and suggests the method that can actually work.",
+                 bg=COLORS['bg'], fg=COLORS['muted'], font=("Segoe UI", 9),
+                 wraplength=540, justify=tk.LEFT).pack(anchor='w', padx=20, pady=(0, 12))
+
+        status = tk.Label(win, text="⏳ Detecting phone…", bg=COLORS['card_alt'],
+                          fg=COLORS['info'], font=("Segoe UI", 10, "bold"),
+                          anchor='w', padx=12, pady=10)
+        status.pack(fill=tk.X, padx=20)
+
+        rec = tk.Frame(win, bg=COLORS['card'], highlightbackground=COLORS['border'],
+                       highlightthickness=1)
+        rec.pack(fill=tk.X, padx=20, pady=12)
+        rec_title = tk.Label(rec, text="Recommended action", bg=COLORS['card'],
+                             fg=COLORS['muted'], font=("Segoe UI", 8, "bold"))
+        rec_title.pack(anchor='w', padx=16, pady=(12, 2))
+        rec_body = tk.Frame(rec, bg=COLORS['card'])
+        rec_body.pack(fill=tk.X, padx=16, pady=(0, 14))
+
+        tk.Label(win, text="All methods", bg=COLORS['bg'], fg=COLORS['muted'],
+                 font=("Segoe UI", 9, "bold")).pack(anchor='w', padx=20)
+        grid = tk.Frame(win, bg=COLORS['bg'])
+        grid.pack(fill=tk.X, padx=20, pady=6)
+
+        def launch(fn):
+            try:
+                win.grab_release()
+            except Exception:
+                pass
+            win.destroy()
+            fn()
+
+        methods = [
+            ("📘 Samsung ADB Cleanup", lambda: launch(lambda: self.frp_adb_unlock('samsung'))),
+            ("📙 Xiaomi ADB Cleanup", lambda: launch(lambda: self.frp_adb_unlock('xiaomi'))),
+            ("📗 Generic ADB Cleanup", lambda: launch(lambda: self.frp_adb_unlock('generic'))),
+            ("⚡ Fastboot Erase FRP", lambda: launch(self.frp_fastboot_erase)),
+            ("📥 Samsung Download / Odin", lambda: launch(self.frp_samsung_download_guide)),
+            ("🧨 EDL 9008 Guide", lambda: launch(self.frp_edl_guide)),
+        ]
+        for i, (txt, cmd) in enumerate(methods):
+            ttk.Button(grid, text=txt, command=cmd).grid(
+                row=i // 2, column=i % 2, sticky='ew', padx=3, pady=3)
+        grid.columnconfigure(0, weight=1)
+        grid.columnconfigure(1, weight=1)
+
+        # ---- Screen lock (PIN / pattern / password) ----
+        tk.Label(win, text="Screen lock · PIN / Pattern / Password", bg=COLORS['bg'],
+                 fg=COLORS['header_fg'], font=("Segoe UI", 9, "bold")
+                 ).pack(anchor='w', padx=20, pady=(10, 2))
+        lock_row = tk.Frame(win, bg=COLORS['bg'])
+        lock_row.pack(fill=tk.X, padx=20)
+        ttk.Button(lock_row, text="🔑 Clear via ADB (root / old Android)",
+                    command=lambda: launch(self.screen_lock_clear_adb)
+                    ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
+        ttk.Button(lock_row, text="🌐 Google Find My Device",
+                   command=lambda: launch(lambda: webbrowser.open("https://www.google.com/android/find"))
+                   ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=3)
+        ttk.Button(lock_row, text="📱 Samsung Find",
+                   command=lambda: launch(lambda: webbrowser.open("https://findmymobile.samsung.com"))
+                   ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(3, 0))
+
+        note = tk.Label(win,
+                        text="FRP (Google account after reset) is different from the screen lock. On a "
+                             "non-rooted, fully encrypted modern phone the screen-lock credential cannot be "
+                             "deleted over ADB: use the official Google/Samsung remote unlock (buttons above) "
+                             "or the synced account. The ADB Clear button works only with root or older Android "
+                             "and removes the local key files after backing them up. This wizard cannot bypass "
+                             "OEM auth servers or Knox.",
+                        bg=COLORS['warning_soft'], fg=COLORS['warning'],
+                        font=("Segoe UI", 8), wraplength=540, justify=tk.LEFT, anchor='w',
+                        padx=10, pady=8)
+        note.pack(fill=tk.X, padx=20, pady=(10, 6))
+
+        foot = tk.Frame(win, bg=COLORS['bg'])
+        foot.pack(fill=tk.X, padx=20, pady=(0, 16))
+        ttk.Button(foot, text="Open full FRP Center",
+                   command=lambda: (launch(lambda: self._select_tab_by_text("FRP Unlock")))
+                   ).pack(side=tk.LEFT)
+        ttk.Button(foot, text="Close", command=win.destroy).pack(side=tk.RIGHT)
+
+        def set_rec(title, text, btn_text, btn_cmd, tone='info'):
+            for w in rec_body.winfo_children():
+                w.destroy()
+            rec_title.config(text=title.upper())
+            tk.Label(rec_body, text=text, bg=COLORS['card'], fg=COLORS['fg'],
+                     font=("Segoe UI", 9), wraplength=500, justify=tk.LEFT,
+                     anchor='w').pack(fill=tk.X, pady=(0, 10))
+            if btn_text and btn_cmd:
+                b = tk.Button(rec_body, text=btn_text, command=btn_cmd,
+                              bg=COLORS['accent'] if tone == 'info' else COLORS['success_btn'],
+                              fg='#fff', relief='flat', font=("Segoe UI", 11, "bold"),
+                              activebackground=COLORS['accent_hover'], padx=16, pady=9,
+                              cursor='hand2')
+                b.pack(fill=tk.X)
+
+        def detect():
+            adb_devs = self.adb.get_devices()
+            fb_devs = self.fastboot.get_devices()
+            if adb_devs:
+                dev = adb_devs[0]
+                brand = (self.adb.get_prop('ro.product.manufacturer', dev) or '').lower()
+                br = 'samsung' if 'samsung' in brand else ('xiaomi' if ('xiaomi' in brand or 'redmi' in brand) else 'generic')
+                headline = f"✓ ADB device: {dev}"
+                self.root.after(0, lambda: status.config(text=headline, fg=COLORS['success']))
+                try:
+                    d = FRPUnlocker(self.adb, self.fastboot).diagnose(dev)
+                    self.root.after(0, lambda: status.config(
+                        text=headline + "   ·   " + d['headline'],
+                        fg=COLORS['success'] if d['tone'] == 'success' else COLORS['warning']))
+                except Exception:
+                    pass
+                self.root.after(0, lambda: set_rec(
+                    "Recommended · ADB cleanup",
+                    "The phone is reachable over ADB. If USB debugging was authorized before the reset, "
+                    "the brand cleanup can remove setup/account state. Works best when the phone still boots to launcher.",
+                    f"▶  Start {br.title()} FRP Cleanup",
+                    lambda: launch(lambda: self.frp_adb_unlock(br))))
+            elif fb_devs:
+                self.root.after(0, lambda: status.config(
+                    text=f"⚡ Fastboot device: {fb_devs[0]}", fg=COLORS['info']))
+                self.root.after(0, lambda: set_rec(
+                    "Recommended · Fastboot",
+                    "Bootloader/Fastboot access detected. On an unlocked bootloader, erasing the FRP "
+                    "partition can clear Factory Reset Protection.",
+                    "⚡  Erase FRP partition",
+                    lambda: launch(self.frp_fastboot_erase)))
+            else:
+                self.root.after(0, lambda: status.config(
+                    text="✗ No authorized ADB or Fastboot device", fg=COLORS['error']))
+                self.root.after(0, lambda: set_rec(
+                    "Choose the phone's current mode",
+                    "If the phone shows the Google/Samsung lock after reset, ADB authorization was likely wiped. "
+                    "Use Download/Odin (Samsung), EDL 9008 (Qualcomm service), or MTK BROM/Preloader. "
+                    "On locked new models these require model-specific service files or authorized tools.",
+                    None, None))
+
+        threading.Thread(target=detect, daemon=True).start()
+
+        if getattr(self, 'lang', 'en') == 'tr':
+            try:
+                self.apply_language(win)
+            except Exception:
+                pass
+
+    def screen_lock_clear_adb(self):
+        """Remove local screen-lock credential files on rooted/old Android.
+
+        Non-rooted modern phones cannot clear the lock over ADB; in that case we
+        route the user to the real alternatives (official remote unlock / Recovery).
+        """
+        devs = self.adb.get_devices()
+        if not devs:
+            states = self.adb.list_devices()
+            if any(s == 'unauthorized' for _sn, s in states):
+                messagebox.showwarning(
+                    "Authorize ADB",
+                    "The phone shows an UNAUTHORIZED ADB key.\n\n"
+                    "Unlock the phone, accept the 'Allow USB debugging?' prompt "
+                    "(check Always allow), then try again.")
+            else:
+                messagebox.showwarning(
+                    "No ADB device",
+                    "No authorized ADB phone.\n\n"
+                    "For a non-rooted phone use the official remote buttons:\n"
+                    "• Google Find My Device (secure/erase)\n"
+                    "• Samsung Find / Find My Mobile (Unlock)\n\n"
+                    "Or boot Recovery and Factory Reset (removes the PIN, but FRP may ask "
+                    "for the previously synced Google account).")
+            return
+
+        dev = devs[0]
+        if not messagebox.askyesno(
+                "Clear screen lock",
+                "This backs up then removes the local PIN / pattern / password files "
+                "(gesture.key, password.key, locksettings.*).\n\n"
+                "Works on ROOTED or older Android. On modern encrypted devices Gatekeeper/"
+                "Keystore may still require the credential; then use the official remote unlock.\n\n"
+                "Continue?"):
+            return
+
+        def task():
+            ok, out = self.adb.shell('su -c id', dev, timeout=15)
+            rooted = bool(ok and 'uid=0' in (out or ''))
+            if not rooted:
+                self.log("Screen-lock clear refused: ADB shell is not root.", 'warning', 'frp')
+                choice = self._ui(
+                    messagebox.askyesno, "Root required",
+                    "ADB shell is NOT root, so lock files cannot be removed.\n\n"
+                    "Use Google Find My Device / Samsung Find, or reboot to Recovery and "
+                    "Factory Reset.\n\nReboot to Recovery now?")
+                if choice:
+                    self.adb.reboot('recovery', dev)
+                    self.log("Rebooted to Recovery for factory reset.", 'info', 'frp')
+                return False, "no root"
+
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            bak = f"/sdcard/lockbak_{stamp}"
+            backup_cmd = (
+                f'su -c "mkdir -p {bak}; '
+                f'cp /data/system/gesture.key /data/system/password.key '
+                f'/data/system/locksettings.db /data/system/locksettings.db-wal /data/system/locksettings.db-shm '
+                f'/data/system/users/0/locksettings.db /data/system/users/0/locksettings.db-wal '
+                f'/data/system/users/0/locksettings.db-shm {bak}/ 2>/dev/null; chmod -R 777 {bak}"')
+            self.log("Backing up lock files to " + bak, 'cmd', 'frp')
+            self.adb.shell(backup_cmd, dev, timeout=60)
+
+            rm_cmd = ('su -c "rm -f /data/system/gesture.key /data/system/password.key '
+                      '/data/system/locksettings.db /data/system/locksettings.db-wal /data/system/locksettings.db-shm '
+                      '/data/system/users/0/locksettings.db /data/system/users/0/locksettings.db-wal '
+                      '/data/system/users/0/locksettings.db-shm"')
+            self.log("Removing lock credential files…", 'cmd', 'frp')
+            rok, rout = self.adb.shell(rm_cmd, dev, timeout=60)
+
+            chk, cout = self.adb.shell('su -c "ls /data/system/*.key 2>/dev/null"', dev, timeout=30)
+            remaining = [l for l in (cout or '').splitlines() if l.strip().endswith('.key')]
+            if remaining:
+                self.log("Some key files remain: " + ", ".join(remaining), 'warning', 'frp')
+            else:
+                self.log("Legacy lock key files removed.", 'success', 'frp')
+
+            reboot = self._ui(
+                messagebox.askyesno, "Done",
+                "Lock credential files processed (backup in " + bak + ").\n\n"
+                "Reboot the phone now? After reboot swipe / try any PIN; if the lock persists, "
+                "the device uses Gatekeeper/Keystore — use the official remote unlock.")
+            if reboot:
+                self.adb.reboot('system', dev)
+            return True, "lock clear attempted"
+
+        self.run_task("Clear screen lock", task)
 
     def frp_adb_unlock(self, brand):
         def action(env):
