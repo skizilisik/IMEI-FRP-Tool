@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.3.2] - 2027-01-02
+
+### UX / Interaction
+- **Reworked scrolling**: replaced per-widget mouse-wheel bindings (which missed dynamically created cards and caused stuck/jumpy scrolling) with one global wheel dispatcher that routes to the scroll column under the cursor; Text/log areas keep native scrolling.
+- **Middle-mouse drag panning** inside scroll columns.
+- Language switch (EN/TR) moved from the footer to the top header for visibility.
+
+### Samsung Exynos support
+- New `samsung_exynos` device profile (`efs`, `cpefs`, `sec_efs`) with Exynos/Universal SoC auto-detection (verified against `essi / exynos9825`).
+- Dedicated **Samsung Exynos EFS Backup / Restore** one-click actions (timestamped `.img` set + manifest) and a new **Samsung Exynos · EFS** method in the IMEI Wizard with root/TWRP prerequisites and honest Knox limitations.
+- Exynos Samsung phones have no QCN/modemst; the supported free route is restoring the same-device EFS.
+
 ## [1.3.1] - 2027-01-02
 
 ### Fixes
