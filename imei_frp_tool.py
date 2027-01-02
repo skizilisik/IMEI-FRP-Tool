@@ -262,17 +262,20 @@ def setup_modern_style(root):
     style.configure('Small.TButton', padding=(8, 4),
                     font=('Segoe UI', 8, 'bold'))
 
-    # ---- Notebook tabs (modern segmented look) ----
+    # ---- Notebook tabs (modern segmented pill look) ----
     style.configure('TNotebook', background=c['bg'], borderwidth=0,
-                    tabmargins=(8, 10, 8, 0))
+                    tabmargins=(10, 12, 10, 0))
     style.configure('TNotebook.Tab',
-                    background='#e2e8f0', foreground='#64748b',
-                    padding=(24, 11), font=('Segoe UI', 10, 'bold'),
-                    borderwidth=0)
+                    background='#e7ecf4', foreground='#64748b',
+                    padding=(17, 9), font=('Segoe UI', 9, 'bold'),
+                    borderwidth=0, focusthickness=0)
     style.map('TNotebook.Tab',
-              background=[('selected', '#ffffff'), ('active', '#f1f5f9')],
+              background=[('selected', '#ffffff'), ('active', '#f4f7fc'),
+                          ('!selected', '#e7ecf4')],
               foreground=[('selected', c['accent']),
-                          ('active', '#0f172a')])
+                          ('active', '#1e293b')],
+              font=[('selected', ('Segoe UI', 9, 'bold'))],
+              expand=[('selected', (0, 0, 0, 0))])
 
     # ---- Inputs ----
     style.configure('TEntry',
@@ -1331,6 +1334,93 @@ class FRPUnlocker:
         status['google_account'] = self.adb.get_prop('ro.frp.disable', device)
 
         return status
+
+    def diagnose(self, device=None):
+        """Read the real FRP / lock / setup / account security state.
+
+        Runs one shell script and parses KEY=VALUE lines. Works on a normally
+        booted, ADB-authorized device; a device sitting on the FRP setup screen
+        usually has limited shell, so missing values are reported as unknown.
+        """
+        script = r'''
+echo FRP_PST=$(getprop ro.frp.pst)
+echo FRP_KNOX=$(getprop ro.knox.frp)
+echo OEM_ALLOWED=$(getprop sys.oem_unlock_allowed)
+echo FLASH_LOCKED=$(getprop ro.boot.flash.locked)
+echo VBOOT=$(getprop ro.boot.verifiedbootstate)
+echo PROVISIONED=$(settings get global device_provisioned 2>/dev/null)
+echo SETUP_DONE=$(settings get secure user_setup_complete 2>/dev/null)
+echo TIMA=$(getprop ro.config.tima)
+echo KNOX=$(getprop ro.config.knox)
+echo KNOX_ATT=$(getprop ro.knox.enhanced.attestation)
+echo MIUI_FRP=$(getprop ro.miui.frp.disable)
+echo FRP_PART=$(ls /dev/block/by-name/frp 2>/dev/null)
+echo GOOGLE_COUNT=$(dumpsys account 2>/dev/null | grep -c "com.google")
+echo FRP_PROPS=$(getprop 2>/dev/null | grep -i frp | tr "\n" ";" | sed "s/;/;;/g")
+'''.strip()
+        data = {
+            'frp_pst': '', 'frp_knox': '', 'oem_allowed': '', 'flash_locked': '',
+            'vboot': '', 'provisioned': '', 'setup_done': '', 'tima': '',
+            'knox': '', 'knox_att': '', 'miui_frp': '', 'frp_part': '',
+            'google_count': '0', 'frp_props': '',
+        }
+        ok, out = self.adb.shell(script, device, timeout=40)
+        if ok and out:
+            for line in out.splitlines():
+                if '=' not in line or line.startswith('echo'):
+                    continue
+                key, _, val = line.partition('=')
+                key = key.strip().lower()
+                if key in data:
+                    data[key] = val.strip()
+
+        # ---- Interpretation ----
+        prov = data['provisioned']
+        setup = data['setup_done']
+        on_setup = (prov == '0' or setup == '0')
+        frp_flag = data['frp_pst'] == '1'
+        try:
+            gcount = int(''.join(ch for ch in data['google_count'] if ch.isdigit()) or '0')
+        except Exception:
+            gcount = 0
+
+        if on_setup:
+            state = 'setup_screen'
+            headline = 'Setup / FRP screen detected'
+            tone = 'error'
+        elif frp_flag:
+            state = 'frp_flag'
+            headline = 'FRP protection flag is ON'
+            tone = 'warning'
+        else:
+            state = 'none_booted'
+            headline = 'No active FRP lock in booted system'
+            tone = 'success'
+
+        data['state'] = state
+        data['headline'] = headline
+        data['tone'] = tone
+        data['on_setup'] = on_setup
+        data['google_count'] = str(gcount)
+
+        notes = []
+        if gcount > 0 and not on_setup:
+            notes.append(f"{gcount} Google account reference(s) on device — remove the account "
+                         "before a factory reset or FRP will activate.")
+        if data['vboot'] == 'green' or data['flash_locked'] == '1':
+            notes.append("Bootloader is locked/verified (green). Fastboot FRP erase and raw "
+                         "partition writes are generally blocked; use ADB cleanup (if authorized "
+                         "before reset), Samsung Download/Odin or EDL service methods.")
+        if data['oem_allowed'] == '0':
+            notes.append("OEM unlocking is disabled.")
+        if data['tima'] or data['knox']:
+            notes.append("Samsung Knox/TIMA present — Knox eFuse and FRP are tied to the account "
+                         "and secure partition; ADB property commands cannot remove a real FRP lock.")
+        if on_setup:
+            notes.append("If this is the FRP screen after reset, ADB authorization was likely wiped; "
+                         "the ADB cleanup buttons will fail unless this PC was re-authorized.")
+        data['notes'] = notes
+        return data
 
     def unlock_frp_samsung(self, device=None, log_callback=None):
         results = []
@@ -2685,6 +2775,50 @@ class RepairManager:
                     m = re.search(r'\s([\w.-]+)\s*->\s*(.+)$', line)
                     if m:
                         parts.append({'name': m.group(1), 'path': m.group(2).strip(), 'size': 0})
+
+        # Fallback size source: /proc/partitions is world-readable even when
+        # /sys/class/block/<dev>/size is SELinux-denied (observed on Samsung).
+        if any(p['size'] <= 0 for p in parts):
+            try:
+                okp, proc = self.adb.shell('cat /proc/partitions', device, timeout=30)
+                blocks = {}
+                if okp and proc:
+                    for line in proc.splitlines():
+                        cols = line.split()
+                        # major minor #blocks name
+                        if len(cols) >= 4 and cols[2].isdigit():
+                            blocks[cols[3]] = int(cols[2])  # 1K blocks
+                for p in parts:
+                    if p['size'] > 0:
+                        continue
+                    base = Path(p['path']).name if p.get('path') else ''
+                    kb = blocks.get(base)
+                    if kb:
+                        p['size'] = kb * 1024
+            except Exception:
+                pass
+
+        # Last resort: one batched blockdev query (works on rooted/TWRP shells).
+        missing = [p for p in parts if p['size'] <= 0 and p.get('path')]
+        if missing:
+            try:
+                nodes = ' '.join(p['path'] for p in missing)
+                okb, bout = self.adb.shell(
+                    f'for n in {nodes}; do echo "$n|$(blockdev --getsize64 $n 2>/dev/null)"; done',
+                    device, timeout=60)
+                if okb and bout:
+                    bmap = {}
+                    for line in bout.splitlines():
+                        if '|' in line:
+                            node, val = line.split('|', 1)
+                            if val.strip().isdigit():
+                                bmap[node.strip()] = int(val.strip())
+                    for p in missing:
+                        if p['path'] in bmap:
+                            p['size'] = bmap[p['path']]
+            except Exception:
+                pass
+
         return parts
 
     def read_partition(self, name, device, out_dir):
@@ -3270,7 +3404,7 @@ IMEI_WIZARD_METHODS = [
 class IMEIFRPToolApp:
     """Modern card-based GUI with mode guidance and safety gates."""
 
-    APP_VERSION = "v1.3.0"
+    APP_VERSION = "v1.3.1"
 
     GUIDES = {
         'garnet_flow': {
@@ -3780,6 +3914,7 @@ class IMEIFRPToolApp:
         self.tab_frp = self.create_frp_tab()
         self.tab_repair = self.create_repair_tab()
         self.create_partition_tab()
+        self.create_wizard_tab()
         self.tab_device = self.create_device_tab()
         self.create_log_tab()
 
@@ -4070,46 +4205,84 @@ class IMEIFRPToolApp:
         outer.grid(row=0, column=0, sticky='nsew', padx=(12, 6), pady=12)
         bind_column_wheel(outer, canvas)
 
-        c1, b1 = self._card(left, "FRP Status", "🛡")
+        # ---- Security / FRP state panel ----
+        c1, b1 = self._card(left, "FRP / Security State", "🛡")
         c1.pack(fill=tk.X, pady=(0, 10))
-        fields = ['Samsung FRP', 'Samsung Knox', 'Xiaomi FRP',
-                  'Xiaomi MIUI', 'Google Account']
-        for field in fields:
-            row = tk.Frame(b1, bg=COLORS['card_alt'])
-            row.pack(fill=tk.X, pady=2)
-            tk.Label(row, text=field, bg=COLORS['card_alt'],
-                     fg=COLORS['muted'], font=("Segoe UI", 9),
-                     width=15, anchor='w').pack(side=tk.LEFT, padx=(8, 0), pady=4)
-            val = tk.Label(row, text="—", bg=COLORS['card_alt'],
-                           fg=COLORS['warning'], font=("Consolas", 9, "bold"),
-                           anchor='w')
-            val.pack(side=tk.LEFT, padx=8)
-            self.frp_status_labels[field] = val
-        ttk.Button(b1, text="🔍  Check FRP Status",
-                   command=self.check_frp_status).pack(fill=tk.X, pady=(8, 0))
 
-        c2, b2 = self._card(left, "ADB FRP Cleanup", "🔓")
+        self.frp_banner = tk.Label(
+            b1, text="FRP state not read yet.\nConnect an authorized phone and press Read.",
+            bg=COLORS['card_alt'], fg=COLORS['muted'],
+            font=("Segoe UI", 9, "bold"), wraplength=330, justify=tk.LEFT, anchor='w',
+            padx=10, pady=8)
+        self.frp_banner.pack(fill=tk.X, pady=(0, 8))
+
+        fields = [
+            ('frp_lock', 'FRP Lock'), ('setup', 'Setup Wizard'),
+            ('oem', 'OEM Unlock'), ('bl', 'Bootloader'),
+            ('vboot', 'Verified Boot'), ('google', 'Google Acct'),
+            ('knox', 'Knox / TIMA'), ('frp_part', 'FRP Partition'),
+        ]
+        grid = tk.Frame(b1, bg=COLORS['card'])
+        grid.pack(fill=tk.X)
+        for i, (key, label) in enumerate(fields):
+            r, c = divmod(i, 2)
+            cell = tk.Frame(grid, bg=COLORS['card_alt'])
+            cell.grid(row=r, column=c, sticky='ew', padx=3, pady=2)
+            grid.columnconfigure(c, weight=1)
+            tk.Label(cell, text=label.upper(), bg=COLORS['card_alt'],
+                     fg=COLORS['muted'], font=("Segoe UI", 7, "bold"),
+                     anchor='w').pack(fill=tk.X, padx=8, pady=(4, 0))
+            val = tk.Label(cell, text="—", bg=COLORS['card_alt'],
+                           fg=COLORS['header_fg'], font=("Consolas", 9, "bold"),
+                           anchor='w')
+            val.pack(fill=tk.X, padx=8, pady=(0, 4))
+            self.frp_status_labels[key] = val
+
+        ttk.Button(b1, text="🔍  Read FRP / Security State", style='Primary.TButton',
+                   command=self.check_frp_status).pack(fill=tk.X, pady=(10, 0))
+
+        # ---- DFTPro-style mode actions ----
+        c2, b2 = self._card(left, "FRP Methods by Mode", "🔓")
         c2.pack(fill=tk.X, pady=(0, 10))
         tk.Label(b2,
-                 text="Works only when USB debugging was authorized before the reset.",
+                 text="Pick the method matching the phone's current mode. "
+                      "ADB cleanup only works if USB debugging was authorized before the reset.",
                  bg=COLORS['card'], fg=COLORS['warning'],
-                 font=("Segoe UI", 8), wraplength=320, justify=tk.LEFT
+                 font=("Segoe UI", 8), wraplength=330, justify=tk.LEFT
                  ).pack(anchor='w', pady=(0, 8))
-        for brand, icon in [('samsung', '📘'), ('xiaomi', '📙'), ('generic', '📗')]:
-            ttk.Button(b2, text=f"{icon}  {brand.title()} FRP Unlock",
-                       command=lambda br=brand: self.frp_adb_unlock(br)
-                       ).pack(fill=tk.X, pady=3)
 
-        c3, b3 = self._card(left, "Fastboot FRP Erase", "⚡")
-        c3.pack(fill=tk.X)
-        ttk.Button(b3, text="🧨  Erase FRP Partition (Fastboot)",
+        tk.Label(b2, text="①  ADB authorized (phone boots to launcher)",
+                 bg=COLORS['card'], fg=COLORS['info'],
+                 font=("Segoe UI", 8, "bold")).pack(anchor='w')
+        for brand, icon in [('samsung', '📘'), ('xiaomi', '📙'), ('generic', '📗')]:
+            ttk.Button(b2, text=f"{icon}  {brand.title()} FRP Cleanup",
+                       command=lambda br=brand: self.frp_adb_unlock(br)
+                       ).pack(fill=tk.X, pady=2)
+
+        tk.Label(b2, text="②  Bootloader / Fastboot (unlocked BL)",
+                 bg=COLORS['card'], fg=COLORS['info'],
+                 font=("Segoe UI", 8, "bold")).pack(anchor='w', pady=(8, 0))
+        ttk.Button(b2, text="🧨  Erase FRP Partition (Fastboot)",
                    style='Danger.TButton',
-                   command=self.frp_fastboot_erase).pack(fill=tk.X)
-        tk.Label(b3,
-                 text="Enters bootloader and runs: fastboot erase frp. "
-                      "The bootloader must be accessible; no other partition is touched.",
+                   command=self.frp_fastboot_erase).pack(fill=tk.X, pady=2)
+
+        tk.Label(b2, text="③  Locked modern Samsung / Qualcomm",
+                 bg=COLORS['card'], fg=COLORS['info'],
+                 font=("Segoe UI", 8, "bold")).pack(anchor='w', pady=(8, 0))
+        row_svc = tk.Frame(b2, bg=COLORS['card'])
+        row_svc.pack(fill=tk.X)
+        ttk.Button(row_svc, text="📥 Samsung Download / Odin",
+                   command=self.frp_samsung_download_guide).pack(
+            side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
+        ttk.Button(row_svc, text="⚡ EDL 9008 Guide",
+                   command=self.frp_edl_guide).pack(
+            side=tk.LEFT, fill=tk.X, expand=True, padx=(3, 0))
+        tk.Label(b2,
+                 text="On locked new Samsung/HyperOS, real FRP removal often needs the account "
+                      "credentials, an authorized service tool or a model-specific exploit — "
+                      "this app does not bypass those security servers.",
                  bg=COLORS['card'], fg=COLORS['muted'],
-                 font=("Segoe UI", 8), wraplength=320, justify=tk.LEFT
+                 font=("Segoe UI", 7), wraplength=330, justify=tk.LEFT
                  ).pack(anchor='w', pady=(8, 0))
 
         log_card, self.frp_log_text = self._make_log_card(
@@ -4584,6 +4757,214 @@ class IMEIFRPToolApp:
                 self._ui(messagebox.showerror, "Erase Failed", f"Could not erase {name}.")
             return ok, "erase"
         self.run_task(f"Erase {name}", task)
+
+    # ------------------------------------------------------------------
+    # IMEI Repair Wizard (DFTPro-style guided methods)
+    # ------------------------------------------------------------------
+    WIZARD_ACTION_LABELS = {
+        'detect': '🔍 Detect', 'diag_enable': '📡 Diag', 'diag_read': '📖 NV Read',
+        'diag_write': '✍ NV Write', 'qcn_backup': '🗄 QCN Backup',
+        'critical_backup': '🧬 Critical Backup', 'qcn_edit': '🔎 QCN Edit',
+        'zero_nv': '🧨 Zero NV', 'qpst_restore': '⚡ QPST Restore',
+        'verify': '✔ Verify', 'check_access': '🔎 Access',
+        'nvram_zip': '📦 NVRAM Zip', 'critical_restore': '♻ Restore',
+    }
+
+    def create_wizard_tab(self):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="  🧭  IMEI Wizard  ")
+        tab.columnconfigure(1, weight=1)
+        tab.rowconfigure(0, weight=1)
+
+        # ---- Left: method selector ----
+        left = tk.Frame(tab, bg=COLORS['bg'], width=300)
+        left.grid(row=0, column=0, sticky='nsew', padx=(12, 6), pady=12)
+        left.grid_propagate(False)
+        left.configure(width=300)
+
+        tk.Label(left, text="IMEI Repair Methods", bg=COLORS['bg'],
+                 fg=COLORS['header_fg'], font=("Segoe UI", 12, "bold"),
+                 anchor='w').pack(fill=tk.X, padx=8, pady=(2, 8))
+
+        self._wizard_selected = IMEI_WIZARD_METHODS[0]['id']
+        self._wizard_done = {m['id']: set() for m in IMEI_WIZARD_METHODS}
+        self._wizard_method_btns = {}
+
+        list_wrap = tk.Frame(left, bg=COLORS['bg'])
+        list_wrap.pack(fill=tk.BOTH, expand=True)
+        for m in IMEI_WIZARD_METHODS:
+            b = tk.Button(list_wrap, anchor='w', justify=tk.LEFT, wraplength=262,
+                          text=f"{m['icon']}  {m['title']}\n      {m['applies']}",
+                          font=("Segoe UI", 9, "bold"), relief='flat', bd=0,
+                          bg=COLORS['card'], fg=COLORS['fg'],
+                          activebackground=COLORS['accent_soft'],
+                          activeforeground=COLORS['header_fg'],
+                          padx=10, pady=8, cursor='hand2',
+                          command=lambda mid=m['id']: self._wizard_select(mid))
+            b.pack(fill=tk.X, pady=4, padx=2)
+            self._wizard_method_btns[m['id']] = b
+
+        tk.Label(left,
+                 text="All operations are logged. Back up QCN/NVRAM/Critical data first. "
+                      "IMEI changes may be illegal.",
+                 bg=COLORS['bg'], fg=COLORS['muted'], font=("Segoe UI", 7),
+                 wraplength=270, justify=tk.LEFT).pack(fill=tk.X, padx=8, pady=(8, 2))
+
+        # ---- Right: scrollable method detail ----
+        outer, inner, canvas = make_scroll_column(tab, width=780)
+        outer.grid(row=0, column=1, sticky='nsew', padx=(6, 12), pady=12)
+        bind_column_wheel(outer, canvas)
+        self.wizard_right_inner = inner
+
+        self._wizard_render()
+        self._wizard_paint_buttons()
+
+    def _wizard_paint_buttons(self):
+        for mid, b in self._wizard_method_btns.items():
+            if mid == self._wizard_selected:
+                b.configure(bg=COLORS['accent_soft'], fg=COLORS['info'])
+            else:
+                b.configure(bg=COLORS['card'], fg=COLORS['fg'])
+
+    def _wizard_select(self, mid):
+        self._wizard_selected = mid
+        self._wizard_paint_buttons()
+        self._wizard_render()
+        self.log(f"IMEI Wizard: {mid}", 'info', 'repair')
+
+    def _wizard_run_action(self, key):
+        table = {
+            'detect': self.repair_detect,
+            'diag_enable': self.repair_diag,
+            'diag_read': self.tucana_diag_read,
+            'diag_write': self.tucana_diag_write,
+            'qcn_backup': self.repair_qcn_backup,
+            'partition_backup': self.repair_backup,
+            'critical_backup': self.critical_backup,
+            'qcn_edit': self.repair_inspect_qcn,
+            'zero_nv': self.tucana_zero_nv,
+            'qpst_restore': self.tucana_qpst_restore,
+            'verify': self.repair_verify_imei,
+            'check_access': self.critical_check_access,
+            'nvram_zip': self.critical_restore_zip,
+            'critical_restore': self.critical_restore,
+        }
+        fn = table.get(key)
+        if fn:
+            try:
+                fn()
+            except Exception as e:
+                self.log(f"Wizard action '{key}' error: {e}", 'error', 'repair')
+                messagebox.showerror("Wizard", f"Action failed: {e}")
+        else:
+            messagebox.showinfo("Manual step",
+                                "This step is performed in the external/service tool.\n"
+                                "Follow the instructions in the step description.")
+
+    def _wizard_render(self):
+        inner = self.wizard_right_inner
+        for w in inner.winfo_children():
+            w.destroy()
+
+        m = next((x for x in IMEI_WIZARD_METHODS if x['id'] == self._wizard_selected),
+                 IMEI_WIZARD_METHODS[0])
+        total = len(m['steps'])
+        done_set = self._wizard_done[m['id']]
+
+        # Header card
+        head = tk.Frame(inner, bg=COLORS['card'], highlightbackground=COLORS['border'],
+                         highlightthickness=1)
+        head.pack(fill=tk.X, pady=(0, 10))
+        hb = tk.Frame(head, bg=COLORS['card'])
+        hb.pack(fill=tk.X, padx=16, pady=(14, 4))
+        tk.Label(hb, text=f"{m['icon']}  {m['title']}", bg=COLORS['card'],
+                 fg=COLORS['header_fg'], font=("Segoe UI", 15, "bold")).pack(anchor='w')
+        risk_color = {'low': COLORS['success'], 'medium': COLORS['warning'],
+                      'medium-high': '#ea580c', 'high': COLORS['error']}.get(m['risk'], COLORS['warning'])
+        meta = tk.Frame(head, bg=COLORS['card'])
+        meta.pack(fill=tk.X, padx=16)
+        tk.Label(meta, text=m['applies'], bg=COLORS['accent_soft'], fg=COLORS['info'],
+                 font=("Segoe UI", 8, "bold"), padx=8, pady=2).pack(side=tk.LEFT, padx=(0, 8))
+        tk.Label(meta, text=f"Risk: {m['risk'].upper()}", bg=COLORS['card'], fg=risk_color,
+                 font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT)
+        tk.Label(head, text=m['summary'], bg=COLORS['card'], fg=COLORS['fg'],
+                 font=("Segoe UI", 9), wraplength=720, justify=tk.LEFT,
+                 anchor='w').pack(fill=tk.X, padx=16, pady=(8, 2))
+        tk.Label(head, text="Prerequisites: " + m['prereq'], bg=COLORS['card'],
+                 fg=COLORS['muted'], font=("Segoe UI", 8, "italic"),
+                 wraplength=720, justify=tk.LEFT, anchor='w').pack(fill=tk.X, padx=16, pady=(2, 14))
+
+        # Target IMEI card (shared with Repair tab state)
+        tcard = tk.Frame(inner, bg=COLORS['card'], highlightbackground=COLORS['border'],
+                         highlightthickness=1)
+        tcard.pack(fill=tk.X, pady=(0, 10))
+        tr = tk.Frame(tcard, bg=COLORS['card'])
+        tr.pack(fill=tk.X, padx=16, pady=10)
+        tk.Label(tr, text="Target IMEI:", bg=COLORS['card'], fg=COLORS['muted'],
+                 font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT)
+        tk.Entry(tr, textvariable=self.repair_imei_var, font=("Consolas", 11),
+                 width=18).pack(side=tk.LEFT, padx=(6, 10))
+        tk.Label(tr, text="Slot:", bg=COLORS['card'], fg=COLORS['muted'],
+                 font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT)
+        ttk.Combobox(tr, textvariable=self.imei_target_var, width=7, state="readonly",
+                     values=["both", "sim1", "sim2"]).pack(side=tk.LEFT, padx=(6, 10))
+        ttk.Button(tr, text="⇩ From IMEI Fix tab", style='Small.TButton',
+                   command=self.repair_use_imei_tab).pack(side=tk.LEFT)
+
+        # Progress card
+        pcard = tk.Frame(inner, bg=COLORS['card'], highlightbackground=COLORS['border'],
+                         highlightthickness=1)
+        pcard.pack(fill=tk.X, pady=(0, 10))
+        pr = tk.Frame(pcard, bg=COLORS['card'])
+        pr.pack(fill=tk.X, padx=16, pady=10)
+        progress = ttk.Progressbar(pr, mode='determinate', maximum=total,
+                                    value=len(done_set))
+        progress.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        plabel = tk.Label(pr, text=f"{len(done_set)}/{total} completed", bg=COLORS['card'],
+                          fg=COLORS['info'], font=("Segoe UI", 9, "bold"), width=16, anchor='e')
+        plabel.pack(side=tk.LEFT, padx=(10, 0))
+
+        # Step cards
+        for idx, (title, detail, actions) in enumerate(m['steps'], start=1):
+            card = tk.Frame(inner, bg=COLORS['card'], highlightbackground=COLORS['border'],
+                            highlightthickness=1)
+            card.pack(fill=tk.X, pady=5)
+            row = tk.Frame(card, bg=COLORS['card'])
+            row.pack(fill=tk.X, padx=14, pady=(10, 2))
+
+            done_var = tk.BooleanVar(value=(idx - 1) in done_set)
+
+            def toggle(_i=idx - 1, _v=done_var):
+                if _v.get():
+                    done_set.add(_i)
+                else:
+                    done_set.discard(_i)
+                progress['value'] = len(done_set)
+                plabel.config(text=f"{len(done_set)}/{total} completed")
+
+            cb = tk.Checkbutton(row, variable=done_var, command=toggle, bg=COLORS['card'],
+                                activebackground=COLORS['card'], bd=0,
+                                selectcolor=COLORS['card_alt'])
+            cb.pack(side=tk.LEFT, padx=(0, 8))
+            num = tk.Label(row, text=str(idx), bg=COLORS['accent_soft'], fg=COLORS['info'],
+                           font=("Segoe UI", 10, "bold"), width=2)
+            num.pack(side=tk.LEFT, padx=(0, 8))
+            tk.Label(row, text=title, bg=COLORS['card'], fg=COLORS['header_fg'],
+                     font=("Segoe UI", 10, "bold"), anchor='w').pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+            tk.Label(card, text=detail, bg=COLORS['card'], fg=COLORS['muted'],
+                     font=("Segoe UI", 9), wraplength=700, justify=tk.LEFT, anchor='w'
+                     ).pack(fill=tk.X, padx=(58, 16), pady=(0, 6))
+
+            if actions:
+                ar = tk.Frame(card, bg=COLORS['card'])
+                ar.pack(fill=tk.X, padx=(58, 16), pady=(0, 12))
+                for label, key in actions:
+                    ttk.Button(ar, text=label, style='Small.TButton',
+                               command=lambda k=key: self._wizard_run_action(k)
+                               ).pack(side=tk.LEFT, padx=(0, 6), pady=2)
+            else:
+                tk.Frame(card, bg=COLORS['card'], height=8).pack()
 
     def create_device_tab(self):
         tab = ttk.Frame(self.notebook)
@@ -5417,18 +5798,68 @@ class IMEIFRPToolApp:
         def task():
             devices = self.adb.get_devices()
             if not devices:
+                self.root.after(0, lambda: self.frp_banner.config(
+                    text="No ADB device.\nConnect an authorized, booted phone (or complete ADB authorization).",
+                    bg=COLORS['danger_soft'], fg=COLORS['error']))
                 self.log("No ADB device for FRP status.", 'error', 'frp')
                 return False, "No device"
-            status = FRPUnlocker(self.adb, self.fastboot).check_frp_status(devices[0])
+            diag = FRPUnlocker(self.adb, self.fastboot).diagnose(devices[0])
 
             def apply_ui():
-                for k, v in status.items():
+                d = diag
+                values = {
+                    'frp_lock': ('ON (pst=1)' if d['frp_pst'] == '1'
+                                 else ('Setup screen' if d['on_setup'] else 'Off / not set')),
+                    'setup': ('Incomplete' if (d['provisioned'] == '0' or d['setup_done'] == '0')
+                              else ('Complete' if d['provisioned'] == '1' or d['setup_done'] == '1' else 'Unknown')),
+                    'oem': ({'1': 'Allowed', '0': 'Disabled'}.get(d['oem_allowed'], 'Unknown')),
+                    'bl': ({'1': 'Locked', '0': 'Unlocked'}.get(d['flash_locked'], 'Unknown')),
+                    'vboot': (d['vboot'] or 'Unknown'),
+                    'google': (d['google_count'] + ' ref.'),
+                    'knox': ('Yes' if (d['tima'] or d['knox']) else 'No'),
+                    'frp_part': ('Present' if d['frp_part'] else 'Not found'),
+                }
+                for k, v in values.items():
                     if k in self.frp_status_labels:
-                        self.frp_status_labels[k].config(text=v or '—')
+                        self.frp_status_labels[k].config(text=v)
+
+                tone_bg = {'error': COLORS['danger_soft'], 'warning': COLORS['warning_soft'],
+                           'success': COLORS['success_soft']}.get(d['tone'], COLORS['card_alt'])
+                tone_fg = {'error': COLORS['error'], 'warning': COLORS['warning'],
+                           'success': COLORS['success']}.get(d['tone'], COLORS['muted'])
+                note = ("\n" + " ".join("• " + n for n in d['notes'][:2])) if d['notes'] else ""
+                self.frp_banner.config(text=d['headline'] + note, bg=tone_bg, fg=tone_fg)
+
             self.root.after(0, apply_ui)
-            self.log("FRP status checked.", 'success', 'frp')
-            return True, "ok"
-        self.run_task("Checking FRP status", task)
+            self.log("FRP/Security state: " + diag['headline'],
+                     'success' if diag['tone'] == 'success' else 'warning', 'frp')
+            for n in diag['notes']:
+                self.log("  note: " + n, 'info', 'frp')
+            return True, diag['headline']
+        self.run_task("Reading FRP / security state", task)
+
+    def frp_samsung_download_guide(self):
+        messagebox.showinfo(
+            "Samsung Download / Odin FRP route",
+            "Modern Samsung FRP cannot be erased with Google fastboot (Samsung uses Odin/Download mode).\n\n"
+            "1) Power off. Hold Vol Up+Vol Down and plug USB, or Vol Down+Bixby/Power on older models → "
+            "Download mode; press Vol Up to continue.\n"
+            "2) Install the Samsung USB driver; Odin (Windows) should show a COM port.\n"
+            "3) FRP removal on current binaries is security-patch dependent and often requires a "
+            "model-specific combination/engineering firmware or an authorized service/credit tool.\n"
+            "4) Flashing wrong BL/AP/CP/CSC can trip Knox or brick the device.\n\n"
+            "If the phone is already set up and ADB is authorized, use the Samsung ADB Cleanup button first.")
+
+    def frp_edl_guide(self):
+        messagebox.showinfo(
+            "EDL 9008 FRP route",
+            "Qualcomm Emergency Download (9008) is a deep service mode.\n\n"
+            "• Enter via test point / EDL cable / 'adb reboot edl' (when ADB works).\n"
+            "• FRP in EDL is handled by professional firehose/auth tools or model-specific loaders; "
+            "this app does not include proprietary loaders or auth servers.\n"
+            "• For Xiaomi/Qualcomm, prefer the QCN/FRP partition route in the IMEI Repair tab when "
+            "bootloader/root access exists.\n\n"
+            "Wrong firehose files can hard-brick the device.")
 
     def frp_adb_unlock(self, brand):
         def action(env):
