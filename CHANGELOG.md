@@ -2,38 +2,21 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.3.0] - 2027-01-02
+
+### Partition Manager (new tab)
+- Live partition table over **ADB/TWRP**: enumerates `/dev/block/by-name` with resolved block path and real byte size (sysfs, no root needed for listing)
+- Live partition table over **Fastboot**: parses `getvar all` (`partition-type` / `partition-size`)
+- **Read / Backup** any partition to a timestamped `.img` (root/TWRP `dd` + pull)
+- **Write Image…** pushes and `dd`-writes a raw image to the selected partition (or `fastboot flash` in bootloader mode)
+- **Erase** via `blkdiscard` with zero-fill fallback (or `fastboot erase`), behind double confirmation
+- **Brick protection**: boot-chain / security / GPT areas (`xbl*`, `abl`, `tz`, `hyp`, `rpm`, `sbl*`, `devcfg`, `keymaster*`, `cmnlib*`, `preloader`, `pgpt/sgpt`, `lk*`, `frp`, ...) are blocked from Write/Erase in the UI; Read stays available
+- Partition-specific color log; selection detail shows name, size and path
+
+### Maintenance
+- Restored the full source tree after a local editor/session reverted `imei_frp_tool.py`; GitHub `main` remains the authoritative copy
+
 ## [1.2.0] - 2027-01-01
-
-### Critical IMEI Data Backup / Write
-- New **Critical IMEI Data** card: one-click backup of every IMEI-bearing partition
-  (`modemst1/2`, `fsg`, `fsc`, `persist`; MTK: `nvram`, `nvdata`, `nvcfg`,
-  `protect1/2`, `proinfo`, `seccfg`) **plus** the live EFS/NV files
-  (`/efs/imei`, `nv_data*`, `/persist/rfs`, `/mnt/vendor/nv*`) archived as `tar.gz`
-- Each backup is a self-contained `critical_<codename>_<time>/` folder with
-  partition images, file archive, `MANIFEST.txt` and MD5 checksums, and also emits a
-  reference-style `<codename>_nvram__<time>.zip` (`nvram.img`, `nvdata.img`, ...)
-- **Write / Restore Critical Backup** pushes and writes the archive and images back
-  via root/TWRP `dd`
-- **Flash NVRAM .zip** accepts the existing MTK reference backups
-  (`*_nvram__*.zip`, e.g. Ruby/Obsidian backups): extracts only the whitelisted
-  NV images and writes them to matching partitions; `vbmeta`/firmware entries are ignored
-- MTK profile partition list corrected to the real by-name set used by those zips
-- **Check Phone Read/Write Access** reports shell/root/TWRP state and resolves every
-  NV partition path, clearly warning when a locked non-rooted device blocks raw `dd`
-- Note: the 1319-byte `devPubKeyModulus_*.bin` files in third-party tool folders are
-  authorization artifacts (server/CPID), not IMEI storage; the actual IMEI data is in
-  the NVRAM images. The app reads/writes those images when root/TWRP/BROM access exists,
-  but cannot mint the proprietary CPID authorization itself
-
-### Device Profiles
-- **Redmi Note 13 Pro 5G / POCO X6 5G (`garnet`, SM7435 / HyperOS)** profile added
-  with an honest **Limited / Secure** capability flag and a dedicated guide:
-  dial-code Diag (`*#*#73694364#*#*`), Board-ID checks, warning not to erase
-  EFS/modemst on a locked bootloader, the board-resistor + authorized-NV reality,
-  and the supported own-QCN restore route
-- **Device-Specific Repair Guide** button in the Repair profile card opens the
-  matching guide for `garnet` / `tucana` / generic devices
-- Added garnet model codes (2312DRA50G/C/I, 2312CRAD3C) to supported models
 
 ### Language
 - **TR / EN language switch** in the footer; preference saved to `config.json`
