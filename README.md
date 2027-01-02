@@ -65,6 +65,11 @@ Professional IMEI fix and FRP unlock tool in the style of DFTPro and Chimera.
 - Read/backup partitions to `.img`, write raw images back, or erase — with boot-chain/GPT partitions blocked from destructive actions and double confirmation
 - Per-partition command log
 
+### IMEI Repair Wizard
+- Guided, DFTPro-style method cards: Qualcomm NV (Diag direct write), Qualcomm QCN route, MediaTek NVRAM / Patch Cert, CPID Critical Data, and Legacy Root ADB
+- Step cards with checkboxes and progress bar; each runnable step is wired to the real backup/Diag/QCN/NVRAM/QPST/verify actions
+- Shared target IMEI + SIM slot (SIM1/SIM2/Both) state across the wizard and Repair tab
+
 ### Mode Guidance & Safety
 - Every sensitive action shows a **step-by-step Mode Guide** before running:
   required mode (ADB+root / Fastboot / EDL 9008 / Diag+QFIL), live detection of
