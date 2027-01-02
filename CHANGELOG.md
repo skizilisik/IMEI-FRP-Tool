@@ -2,6 +2,28 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.3.1] - 2027-01-02
+
+### Fixes
+- **Partition sizes now correct on Samsung/new kernels**: `/sys/class/block/<dev>/size` is
+  SELinux-denied on some devices (showed `0 B`). Sizes now fall back to world-readable
+  `/proc/partitions` (1K blocks) and then a batched `blockdev --getsize64` (root/TWRP).
+  Verified live on SM-S942B: all 41 partitions show real sizes (e.g. `efs` = 20 MiB).
+- **FRP tab rebuilt as a real security-state panel**: one read runs a combined diagnostic
+  (`ro.frp.pst`, OEM unlock, flash lock, verified boot, `device_provisioned`,
+  `user_setup_complete`, Knox/TIMA, FRP partition node, Google account references) and shows a
+  color banner (setup/FRP screen · flag ON · none) with contextual notes.
+- FRP actions reorganized DFTPro-style by connection mode: ADB cleanup → Fastboot erase →
+  Samsung Download/Odin guide → EDL 9008 guide, with honest limitations for locked modern devices.
+
+### New
+- **IMEI Wizard tab (interactive)**: 5 guided methods — Qualcomm NV (Diag), Qualcomm QCN route,
+  MediaTek NVRAM/Patch Cert, CPID Critical Data, Legacy Root ADB — each with step cards,
+  per-step done checkboxes + progress bar, shared target IMEI/Slot fields and working action
+  buttons wired to the real engine (detect, Diag NV read/write, QCN backup/edit, critical
+  backup, Zero NV, QPST restore, NVRAM zip, verify).
+- Notebook tabs restyled as compact segmented pills so 8 tabs fit smaller widths.
+
 ## [1.3.0] - 2027-01-02
 
 ### Partition Manager (new tab)
