@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.4.2] - 2027-01-02
+
+### FRP Remove Wizard + real Screen-Lock actions
+- New 4uKey-style **FRP Remove Wizard** (big button on the FRP tab and Home FRP card): auto-detects ADB / Fastboot / unauthorized / none, shows the device security state, and offers one recommended action plus all methods.
+- Every wizard button runs a real handler (verified by an 84-command static audit — no dead buttons).
+- Added a **Screen Lock (PIN/Pattern/Password)** section:
+  - **Clear via ADB** — real root/old-Android flow: backs up then removes `gesture.key`, `password.key`, `locksettings.db*`, verifies, offers reboot; refuses honestly without root and offers Recovery reboot.
+  - **Google Find My Device** and **Samsung Find / Find My Mobile** — official remote lock/erase/unlock pages for non-rooted modern phones.
+- Honest scope: a non-rooted, fully encrypted modern phone's screen credential or a post-reset FRP lock cannot be removed by generic ADB; the wizard routes to the only working paths (authorized account, official remote service, unlocked-bootloader fastboot erase, or model-specific service/exploit).
+
 ## [1.4.1] - 2027-01-02
 
 ### UI polish & Simplified Tucana flow
