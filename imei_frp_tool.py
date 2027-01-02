@@ -347,20 +347,37 @@ def setup_modern_style(root):
     style.configure('Small.TButton', padding=(8, 4),
                     font=('Segoe UI', 8, 'bold'))
 
-    # ---- Notebook tabs (modern segmented pill look) ----
+    # ---- Notebook tabs: flat equal-aligned segmented pills, no offset ----
+    TAB_BG = '#e7ecf4'
+    TAB_BORDER = '#d7deea'
     style.configure('TNotebook', background=c['bg'], borderwidth=0,
-                    tabmargins=(10, 12, 10, 0))
+                    tabmargins=(12, 10, 12, 0), bordercolor=c['bg'],
+                    lightcolor=c['bg'], darkcolor=c['bg'])
     style.configure('TNotebook.Tab',
-                    background='#e7ecf4', foreground='#64748b',
-                    padding=(17, 9), font=('Segoe UI', 9, 'bold'),
-                    borderwidth=0, focusthickness=0)
+                    background=TAB_BG, foreground='#5b6b82',
+                    padding=(16, 8), font=('Segoe UI', 9, 'bold'),
+                    borderwidth=1, focusthickness=0,
+                    bordercolor=TAB_BORDER, lightcolor=TAB_BORDER,
+                    darkcolor=TAB_BORDER)
+    # Identical padding/borders in EVERY state -> selected tab never shifts down.
     style.map('TNotebook.Tab',
-              background=[('selected', '#ffffff'), ('active', '#f4f7fc'),
-                          ('!selected', '#e7ecf4')],
-              foreground=[('selected', c['accent']),
-                          ('active', '#1e293b')],
-              font=[('selected', ('Segoe UI', 9, 'bold'))],
-              expand=[('selected', (0, 0, 0, 0))])
+              background=[('selected', c['accent']),
+                          ('active', '#f2f6fd'),
+                          ('!selected', TAB_BG)],
+              foreground=[('selected', '#ffffff'),
+                          ('active', '#1e293b'),
+                          ('!selected', '#5b6b82')],
+              bordercolor=[('selected', c['accent']),
+                            ('active', TAB_BORDER),
+                            ('!selected', TAB_BORDER)],
+              lightcolor=[('selected', c['accent']),
+                          ('!selected', TAB_BORDER)],
+              darkcolor=[('selected', c['accent']),
+                         ('!selected', TAB_BORDER)],
+              padding=[('selected', (16, 8)), ('active', (16, 8)),
+                       ('!selected', (16, 8))],
+              expand=[('selected', (0, 0, 0, 0)), ('!selected', (0, 0, 0, 0))],
+              focuscolor=[('selected', c['accent']), ('!selected', TAB_BG)])
 
     # ---- Inputs ----
     style.configure('TEntry',
@@ -3527,7 +3544,7 @@ IMEI_WIZARD_METHODS = [
 class IMEIFRPToolApp:
     """Modern card-based GUI with mode guidance and safety gates."""
 
-    APP_VERSION = "v1.4.0"
+    APP_VERSION = "v1.4.1"
 
     GUIDES = {
         'samsung_exynos': {
@@ -4636,8 +4653,44 @@ class IMEIFRPToolApp:
         outer.grid(row=0, column=0, sticky='nsew', padx=(12, 6), pady=12)
         bind_column_wheel(outer, canvas)
 
-        # ---- Tucana verified quick flow ----
-        tc, tb = self._card(left, "Tucana / Mi Note 10 · Verified", "⭐")
+        # ---- Simplified Quick Repair (primary flow) ----
+        qc, qb = self._card(left, "Quick IMEI Repair", "🚀")
+        qc.pack(fill=tk.X, pady=(0, 10))
+        self._quick_card = qc
+        self.quick_mode_var = tk.StringVar(value="Mode: checking…")
+        self.quick_imei_var = tk.StringVar(value="IMEI: —")
+        tk.Label(qb, textvariable=self.quick_mode_var, bg=COLORS['card'],
+                 fg=COLORS['info'], font=("Segoe UI", 9, "bold"),
+                 anchor='w', wraplength=320, justify=tk.LEFT).pack(fill=tk.X)
+        tk.Label(qb, textvariable=self.quick_imei_var, bg=COLORS['card'],
+                 fg=COLORS['muted'], font=("Consolas", 9),
+                 anchor='w').pack(fill=tk.X, pady=(1, 8))
+        tk.Label(qb, text="New IMEI (15 digits):", bg=COLORS['card'],
+                 fg=COLORS['muted'], font=("Segoe UI", 8, "bold")).pack(anchor='w')
+        self.tucana_quick_imei_var = tk.StringVar()
+        tk.Entry(qb, textvariable=self.tucana_quick_imei_var,
+                 font=("Consolas", 12)).pack(fill=tk.X, pady=(2, 8))
+        self.quick_progress = ttk.Progressbar(qb, mode='determinate', maximum=7)
+        self.quick_progress.pack(fill=tk.X)
+        self.quick_status = tk.StringVar(value="Ready. Connect the phone, then press Repair.")
+        tk.Label(qb, textvariable=self.quick_status, bg=COLORS['card'],
+                 fg=COLORS['muted'], font=("Segoe UI", 8),
+                 wraplength=320, justify=tk.LEFT, anchor='w').pack(fill=tk.X, pady=(4, 8))
+        tk.Button(qb, text="🚀  ONE-CLICK REPAIR", command=self.tucana_quick_repair,
+                  bg=COLORS['success_btn'], fg='#ffffff', relief='flat',
+                  activebackground=COLORS['success_hover'], activeforeground='#ffffff',
+                  font=("Segoe UI", 12, "bold"), cursor='hand2',
+                  padx=10, pady=10).pack(fill=tk.X)
+        adv_row = tk.Frame(qb, bg=COLORS['card'])
+        adv_row.pack(fill=tk.X, pady=(8, 0))
+        self._adv_open = False
+        ttk.Button(adv_row, text="▸ Advanced manual steps (QCN / NV / Diag / QPST)",
+                   style='Small.TButton', command=self._toggle_tucana_advanced
+                   ).pack(fill=tk.X)
+
+        # ---- Tucana verified advanced flow (collapsed by default) ----
+        tc, tb = self._card(left, "Tucana / Mi Note 10 · Advanced", "⭐")
+        self._tucana_card = tc
         tc.pack(fill=tk.X, pady=(0, 10))
         self.tucana_assets = RepairManager.find_tucana_assets()
         a = self.tucana_assets
@@ -4691,6 +4744,7 @@ class IMEIFRPToolApp:
 
         c1, b1 = self._card(left, "Device Profile", "📟")
         c1.pack(fill=tk.X, pady=(0, 10))
+        self._repair_profile_card = c1
         for field in ['Codename', 'Profile', 'Chipset', 'SoC']:
             row = tk.Frame(b1, bg=COLORS['card'])
             row.pack(fill=tk.X, pady=1)
@@ -4831,9 +4885,127 @@ class IMEIFRPToolApp:
         log_card, self.repair_log_text = self._make_log_card(
             tab, 'repair', "🖥  Repair Log")
         log_card.grid(row=0, column=1, sticky='nsew', padx=(6, 12), pady=12)
+
+        # Advanced Tucana manual card is collapsed behind Quick Repair.
+        try:
+            self._tucana_card.pack_forget()
+        except Exception:
+            pass
         return tab
 
-    # ------------------------------------------------------------------
+    def _toggle_tucana_advanced(self):
+        card = getattr(self, '_tucana_card', None)
+        if card is None:
+            return
+        self._adv_open = not getattr(self, '_adv_open', False)
+        if self._adv_open:
+            anchor = getattr(self, '_repair_profile_card', None)
+            if anchor is not None:
+                card.pack(fill=tk.X, pady=(0, 10), before=anchor)
+            else:
+                card.pack(fill=tk.X, pady=(0, 10))
+        else:
+            card.pack_forget()
+
+    def tucana_quick_repair(self):
+        """Simplified one-box flow: detect -> backup -> patch QCN -> diag -> write."""
+        new_imei = self.tucana_quick_imei_var.get().strip()
+        if not QCNManager.luhn_ok(new_imei):
+            messagebox.showerror("IMEI", "Enter a valid 15-digit IMEI (Luhn check failed).")
+            return
+        self.repair_imei_var.set(new_imei)
+
+        devs = self.adb.get_devices()
+        if not devs:
+            messagebox.showerror("No Device",
+                                 "Connect the Tucana / Xiaomi phone and authorize ADB, then try again.")
+            return
+        dev = devs[0]
+        _k, profile, codename, _soc = self.repair_manager.detect_profile(dev)
+
+        if codename != 'tucana' and not messagebox.askyesno(
+                "Device check",
+                f"Detected '{codename or 'unknown'}', not 'tucana'.\n\n"
+                "This quick flow is tuned for Mi Note 10 (tucana). Continue anyway?"):
+            return
+
+        if not messagebox.askyesno(
+                "Quick IMEI Repair",
+                f"Device: {codename}\nNew IMEI: {new_imei}\n\n"
+                "The app will: read mode/IMEI, back up critical EFS/NV, patch a QCN base "
+                "(SIM2 layout), enable Diag, then restore via QPST when available.\n\n"
+                "NV zeroing / TWRP reboot stages stay in Advanced if the write is refused.\n\nContinue?"):
+            return
+
+        def set_progress(n, status):
+            self.root.after(0, lambda: (
+                self.quick_progress.configure(value=n),
+                self.quick_status.set(status)))
+
+        def task():
+            rm = self.repair_manager
+            try:
+                cur = self.adb.get_imei(dev)
+                self.root.after(0, lambda: self.quick_imei_var.set("IMEI: " + (cur or "restricted")))
+                self.root.after(0, lambda: self.quick_mode_var.set(f"Mode: ADB · {codename}"))
+            except Exception:
+                pass
+
+            set_progress(1, "Backing up critical EFS/NV…")
+            self.log("Quick Repair: critical backup", 'info', 'repair')
+            try:
+                rm.backup_critical(profile, dev)
+            except Exception as e:
+                self.log(f"Backup warning: {e}", 'warning', 'repair')
+
+            set_progress(3, "Preparing QCN base…")
+            base = self.tucana_base_var.get().strip() if hasattr(self, 'tucana_base_var') else ''
+            if not base or not Path(base).exists():
+                base = (rm.find_tucana_assets().get('qcns') or [''])[0]
+            if not base or not Path(base).exists():
+                set_progress(0, "No QCN base — use Advanced → Select QCN.")
+                self._ui(messagebox.showwarning, "QCN base missing",
+                         "No Tucana QCN base was found.\nUse Advanced manual steps to select a QCN file.")
+                return False, "no qcn base"
+
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            patched = rm.backup_dir / f"Tucana_Quick_{new_imei}_{stamp}.qcn"
+            set_progress(4, "Patching IMEI into QCN (SIM2)…")
+            try:
+                res = QCNManager.create_patched_copy(base, patched, new_imei, slots='sim2')
+                self._qcn_path = res['dst']
+                self.log(f"Quick patched QCN: {res['dst']} ({len(res['changes'])} changes)",
+                         'success', 'repair')
+                self.root.after(0, lambda: self.qcn_label.config(
+                    text="📄 " + res['dst'], fg=COLORS['success']))
+            except Exception as e:
+                self.log(f"QCN patch failed: {e}", 'error', 'repair')
+                self._ui(messagebox.showerror, "QCN patch", str(e))
+                return False, "patch failed"
+
+            set_progress(5, "Enabling Diag…")
+            try:
+                rm.enable_diag_mode(dev)
+            except Exception as e:
+                self.log(f"Diag warning: {e}", 'warning', 'repair')
+
+            set_progress(6, "Restoring QCN over Diag/QPST…")
+            qres = rm.qpst_restore(str(patched))
+            if qres.get('ok'):
+                set_progress(7, "QPST restore completed — reboot and Verify.")
+                self._ui(messagebox.showinfo, "Quick Repair",
+                         "QCN restored via QPST.\nReboot, then press Verify IMEI.")
+            else:
+                set_progress(6, "QPST unavailable — follow QFIL steps in Repair Log.")
+                self.log("QPST agent unavailable; use Advanced → QPST/QFIL Restore with patched file.",
+                         'warning', 'repair')
+                self._ui(messagebox.showinfo, "Next step",
+                         "Patched QCN ready and Diag requested.\n"
+                         "If QPST COM automation is unavailable, restore it with QPST/QFIL, then reboot.")
+            return True, "quick repair done"
+
+        self.run_task("Tucana Quick Repair", task)
+
     # ------------------------------------------------------------------
     # Partition Manager tab
     # ------------------------------------------------------------------
@@ -5302,6 +5474,13 @@ class IMEIFRPToolApp:
                                ).pack(side=tk.LEFT, padx=(0, 6), pady=2)
             else:
                 tk.Frame(card, bg=COLORS['card'], height=8).pack()
+
+        # Translate freshly built wizard content when Turkish is active.
+        if getattr(self, 'lang', 'en') == 'tr':
+            try:
+                self.apply_language(inner)
+            except Exception:
+                pass
 
     def create_device_tab(self):
         tab = ttk.Frame(self.notebook)
@@ -6279,6 +6458,16 @@ class IMEIFRPToolApp:
                 for k, v in vals.items():
                     if k in self.repair_profile_labels:
                         self.repair_profile_labels[k].config(text=v)
+                try:
+                    self.quick_mode_var.set(
+                        f"Mode: ADB · {codename or '?'} · {profile.get('name','')}")
+                except Exception:
+                    pass
+                try:
+                    _imei = self.adb.get_imei(device)
+                    self.quick_imei_var.set("Current IMEI: " + (_imei or "restricted / unknown"))
+                except Exception:
+                    pass
             self.root.after(0, apply_ui)
             self.log(f"Detected {codename} → {key} ({profile.get('name')})",
                      'success', 'repair')
