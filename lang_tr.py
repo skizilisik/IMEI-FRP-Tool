@@ -127,6 +127,13 @@ TR = {
     "open backup folder": "Yedek Klasörünü Aç",
     "repair log": "Onarım Günlüğü",
 
+    # IMEI Wizard tab
+    "imei wizard": "IMEI Sihirbazı",
+    "imei repair methods": "IMEI Onarım Yöntemleri",
+    "target imei:": "Hedef IMEI:",
+    "slot:": "Slot:",
+    "from imei fix tab": "IMEI Onarımı sekmesinden al",
+
     # Partition Manager tab
     "partition manager": "Bölüm Yöneticisi",
     "mode": "Mod",
