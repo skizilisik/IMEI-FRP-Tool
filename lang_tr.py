@@ -87,15 +87,6 @@ TR = {
     "frp operation log": "FRP İşlem Günlüğü",
 
     # Repair tab
-    "critical imei data": "Kritik IMEI Verisi",
-    "backs up the actual imei bearing data modemst1 2 fsg fsc persist images and the efs nv files efs imei nv data persist rfs nvram nvdata for mtk restore writes them back":
-        "IMEI'yi taşıyan gerçek verileri yedekler: modemst1/2, fsg, fsc, persist görüntüleri "
-        "ILE EFS/NV dosyaları (/efs/imei, nv_data, /persist/rfs, MTK için NVRAM/NVDATA). "
-        "Geri yükleme bunları telefona yazar.",
-    "backup critical imei data": "Kritik IMEI Verisini Yedekle",
-    "write restore critical backup": "Kritik Yedeği Yaz / Geri Yükle",
-    "flash nvram zip mtk reference backups": "NVRAM .zip Yaz (MTK yedekleri)",
-    "check phone read write access": "Telefon Okuma/Yazma Erişimini Kontrol Et",
     "tucana mi note 10 verified": "Tucana / Mi Note 10 · Doğrulanmış",
     "base qcn auto detected from d mi note10 or browse":
         "Baz QCN (D:\\MiNote10 klasöründen otomatik veya göz at):",
@@ -135,6 +126,16 @@ TR = {
     "backups": "Yedekler",
     "open backup folder": "Yedek Klasörünü Aç",
     "repair log": "Onarım Günlüğü",
+
+    # Partition Manager tab
+    "partition manager": "Bölüm Yöneticisi",
+    "mode": "Mod",
+    "refresh list": "Listeyi Yenile",
+    "no partition selected": "Bölüm seçilmedi",
+    "read backup": "Oku / Yedekle",
+    "write image": "İmaj Yaz…",
+    "erase": "Sil",
+    "partition log": "Bölüm Günlüğü",
 
     # Device tab
     "adb device control": "ADB Cihaz Kontrolü",
