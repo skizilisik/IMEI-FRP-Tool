@@ -308,6 +308,19 @@ def setup_modern_style(root):
                     background='#cbd5e1', troughcolor=c['bg'],
                     bordercolor=c['bg'], arrowcolor='#475569')
 
+    # Treeview (Partition Manager table)
+    style.configure('Treeview',
+                    background='#ffffff', fieldbackground='#ffffff',
+                    foreground='#0f172a', rowheight=26, borderwidth=0,
+                    font=('Consolas', 9))
+    style.configure('Treeview.Heading',
+                    background='#eef2f7', foreground='#0f172a',
+                    font=('Segoe UI', 9, 'bold'), relief='flat', padding=(6, 5))
+    style.map('Treeview',
+              background=[('selected', '#dbeafe')],
+              foreground=[('selected', '#1d4ed8')])
+    style.map('Treeview.Heading', background=[('active', '#e2e8f0')])
+
     # Combobox dropdown list
     root.option_add('*TCombobox*Listbox.background', c['input_bg'])
     root.option_add('*TCombobox*Listbox.foreground', c['input_fg'])
@@ -2619,6 +2632,121 @@ class RepairManager:
         self.log("No allowed NVRAM partitions were written.", 'error')
         return False
 
+    # ---------- Partition Manager ----------
+
+    # Low-level boot-chain / partition-table areas that must never be erased or
+    # flashed from this UI (doing so can hard-brick the device).
+    PROTECTED_PARTS = {
+        'xbl', 'xbl_config', 'abl', 'tz', 'hyp', 'rpm', 'sbl1', 'sbl2', 'sbl3',
+        'devcfg', 'keymaster', 'keymint', 'cmnlib', 'cmnlib64', 'uefisecapp',
+        'storsec', 'ddr', 'apdp', 'msadp', 'preloader', 'pgpt', 'sgpt',
+        'bootloader', 'lk', 'lk2', 'uefi', 'sec', 'secro',
+    }
+
+    @classmethod
+    def is_protected(cls, name):
+        base = re.sub(r'_[ab]$', '', (name or '').lower())
+        return base in cls.PROTECTED_PARTS
+
+    def list_adb_partitions(self, device):
+        """Enumerate /dev/block/by-name with resolved path and byte size.
+
+        Size is read from world-readable /sys/class/block/<dev>/size, so root is
+        not required just for listing.
+        """
+        script = (
+            'for p in /dev/block/by-name/*; do '
+            'n=${p##*/}; '
+            'r=$(readlink -f "$p" 2>/dev/null); '
+            'b=${r##*/}; '
+            's=$(cat /sys/class/block/$b/size 2>/dev/null); '
+            'echo "$n|$r|$(( ${s:-0} * 512 ))"; '
+            'done'
+        )
+        ok, out = self.adb.shell(script, device, timeout=60)
+        parts = []
+        if ok and out:
+            for line in out.splitlines():
+                line = line.strip()
+                if '|' not in line:
+                    continue
+                chunks = line.split('|')
+                if len(chunks) < 3 or not chunks[0]:
+                    continue
+                try:
+                    size = int(chunks[2])
+                except ValueError:
+                    size = 0
+                parts.append({'name': chunks[0], 'path': chunks[1], 'size': size})
+        if not parts:
+            ok2, out2 = self.adb.shell('ls -l /dev/block/by-name 2>/dev/null', device, timeout=30)
+            if ok2 and out2:
+                for line in out2.splitlines():
+                    m = re.search(r'\s([\w.-]+)\s*->\s*(.+)$', line)
+                    if m:
+                        parts.append({'name': m.group(1), 'path': m.group(2).strip(), 'size': 0})
+        return parts
+
+    def read_partition(self, name, device, out_dir):
+        """dd a partition to a timestamped .img and pull it to the PC."""
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        block = self._block_path(name, device)
+        remote = f'/data/local/tmp/pm_read_{name}_{stamp}.img'
+        local = out_dir / f'{name}_{stamp}.img'
+        dd = f'dd if={block} of={remote} bs=4096'
+        ok, _ = self.adb.shell(f'su -c "{dd}"', device, timeout=1800)
+        if not ok:
+            ok, _ = self.adb.shell(dd, device, timeout=1800)
+        if not ok:
+            return None
+        self.adb.shell(f'su -c "chmod 666 {remote}"', device)
+        pull_ok, _ = self.adb.pull(remote, local, device, timeout=3600)
+        self.adb.shell(f'su -c "rm -f {remote}"', device)
+        return local if pull_ok and local.exists() and local.stat().st_size > 0 else None
+
+    def write_partition(self, name, img_path, device):
+        """Push a raw image and dd it to the named partition."""
+        block = self._block_path(name, device)
+        remote = f'/data/local/tmp/pm_write_{name}.img'
+        if not self.adb.push(img_path, remote, device, timeout=3600)[0]:
+            return False
+        self.adb.shell(f'su -c "chmod 666 {remote}"', device)
+        dd = f'dd if={remote} of={block} bs=4096'
+        ok, _ = self.adb.shell(f'su -c "{dd}"', device, timeout=3600)
+        if not ok:
+            ok, _ = self.adb.shell(dd, device, timeout=3600)
+        self.adb.shell(f'su -c "rm -f {remote}"', device)
+        return ok
+
+    def erase_partition(self, name, device):
+        """Discard/zero a partition quickly (blkdiscard, dd fallback)."""
+        block = self._block_path(name, device)
+        cmd = (f'su -c "blkdiscard {block} 2>/dev/null || '
+               f'dd if=/dev/zero of={block} bs=1M 2>/dev/null; echo PM_ERASE_DONE"')
+        ok, out = self.adb.shell(cmd, device, timeout=3600)
+        return bool(ok and 'PM_ERASE_DONE' in (out or ''))
+
+    def fastboot_partitions(self):
+        """Parse `fastboot getvar all` into partition name/type/size rows."""
+        ok, out = self.fastboot.execute('getvar all', timeout=45)
+        parts = {}
+        for line in (out or '').splitlines():
+            mt = re.search(r'partition-type(?:\[[^\]]+\])?:\s*([^:\s]+)\s*:\s*(.*)', line)
+            if mt:
+                parts.setdefault(mt.group(1).strip(), {})['type'] = mt.group(2).strip()
+                continue
+            ms = re.search(r'partition-size(?:\[[^\]]+\])?:\s*([^:\s]+)\s*:\s*(0x[0-9a-fA-F]+|\d+)', line)
+            if ms:
+                try:
+                    size = int(ms.group(2), 0)
+                except ValueError:
+                    size = 0
+                parts.setdefault(ms.group(1).strip(), {})['size'] = size
+        return [{'name': k, 'type': v.get('type', ''), 'size': v.get('size', 0)}
+                for k, v in sorted(parts.items())]
+
     def check_nv_access(self, profile, device=None):
         """Report whether raw NV partition read/write is possible on the device."""
         report = {'device': device, 'shell_uid': '?', 'root': False,
@@ -3015,10 +3143,134 @@ finally { try { if ($app) { $app.Quit() } } catch {} }
         return True, "Flow ready: backup done, EDL ready - import QCN with QFIL"
 
 
+IMEI_WIZARD_METHODS = [
+    {
+        'id': 'qc_nv',
+        'title': 'Qualcomm NV Method (Diag Direct)',
+        'icon': '📡',
+        'applies': 'Qualcomm · Diag port',
+        'risk': 'medium',
+        'summary': 'Write NV550 IMEI directly over the Diag COM port using the same '
+                   'HDLC/NV protocol as professional tools. No QPST required for the IMEI item.',
+        'prereq': 'Diag enabled (root setprop OR HyperOS dial code *#*#73694364#*#*) · Qualcomm driver · backup first',
+        'steps': [
+            ('Detect device & chipset', 'Confirm the phone is Qualcomm and read codename/SoC.',
+             [('🔍 Detect', 'detect')]),
+            ('Enable Diag mode', 'Root: setprop sys.usb.config diag,adb. HyperOS no-root: dial *#*#73694364#*#*. Set USB mode to "No data transfer".',
+             [('📡 Enable Diag', 'diag_enable')]),
+            ('Read current NV550 IMEI', 'Verify the Diag port answers NV550 reads for SIM1/SIM2 contexts.',
+             [('📖 Diag Read IMEI', 'diag_read')]),
+            ('Back up before writing', 'Save QCN and critical NV/EFS partitions so the operation is reversible.',
+             [('🗄 QCN Backup', 'qcn_backup'), ('🧬 Critical Backup', 'critical_backup')]),
+            ('Write IMEI via NV Method', 'Enter the target IMEI above, choose SIM1/SIM2/Both, then write. '
+                                          'A 0x42/access-denied answer means this firmware locks NV writes — use the QCN or CPID route.',
+             [('✍ Direct Diag Write', 'diag_write')]),
+            ('Reboot & verify', 'Reboot, check *#06# and network registration; use Verify IMEI.',
+             [('✔ Verify IMEI', 'verify')]),
+        ],
+    },
+    {
+        'id': 'qc_qcn',
+        'title': 'Qualcomm QCN Route (Verified / Tucana)',
+        'icon': '🗄️',
+        'applies': 'Qualcomm · root/TWRP · QPST',
+        'risk': 'medium-high',
+        'summary': 'The classic, file-verified route: back up QCN/NV, patch the IMEI in the QCN '
+                   'with the built-in engine, optionally clear NV write-protection, restore via QPST.',
+        'prereq': 'Unlocked bootloader or root/TWRP · QPST installed · device-matching QCN base',
+        'steps': [
+            ('Detect & verify profile', 'Confirm exact codename (e.g. tucana).',
+             [('🔍 Detect', 'detect')]),
+            ('Partition + Critical backup', 'Back up modemst1/2, fsg, fsc, persist and EFS/NV files.',
+             [('💾 Partition Backup', 'partition_backup'), ('🧬 Critical Backup', 'critical_backup')]),
+            ('Enable Diag', 'Open the Qualcomm Diag port.',
+             [('📡 Enable Diag', 'diag_enable')]),
+            ('QCN backup', 'Use QPST Backup QCN or the guided backup; keep the file safe.',
+             [('🗄 QCN Backup', 'qcn_backup')]),
+            ('Patch IMEI in QCN', 'Open the QCN Inspector: it lists SIM1/SIM2 NV records; enter the new IMEI and create a patched copy (original is never changed).',
+             [('🔎 Inspect / Patch QCN', 'qcn_edit')]),
+            ('Optional: Zero NV protection', 'Only if the write is refused: zero modemst1/2, fsg, fsc from TWRP. Requires the backups from step 2.',
+             [('🧨 Zero NV (guided)', 'zero_nv')]),
+            ('Restore patched QCN', 'QPST Software Download → Restore QCN (the app drives QPST COM when available).',
+             [('⚡ QPST Restore', 'qpst_restore')]),
+            ('Reboot & verify', 'SIM in correct slot, check IMEI and network.',
+             [('✔ Verify IMEI', 'verify')]),
+        ],
+    },
+    {
+        'id': 'mtk_nvram',
+        'title': 'MediaTek NVRAM / Patch Cert Modem',
+        'icon': '📦',
+        'applies': 'MediaTek · NVRAM/NVDATA',
+        'risk': 'medium',
+        'summary': 'MTK IMEI lives in nvram/nvdata/protect partitions. Back up the full NVRAM set; '
+                   'write back an original or server-patched NVRAM/Cert zip.',
+        'prereq': 'Root/TWRP for dd, or BROM/Preloader (mtkclient / SP Flash / Maui Meta) when locked',
+        'steps': [
+            ('Detect MediaTek device', 'Confirm MTK platform and the NVRAM partition set.',
+             [('🔍 Detect', 'detect')]),
+            ('Check raw access', 'Verify root/TWRP and nvram/nvdata/protect partition visibility.',
+             [('🔎 Check Access', 'check_access')]),
+            ('Back up NVRAM / Critical data', 'Creates the reference-style *_nvram__*.zip plus EFS/NV archive and manifest.',
+             [('🧬 Critical Backup', 'critical_backup')]),
+            ('Obtain patched NVRAM / Cert', 'If using a CPID/Cert server, process the backup externally and download the patched zip. We do not run that server.',
+             []),
+            ('Write NVRAM zip', 'Flash the original or patched NVRAM zip (only whitelisted NV images are written).',
+             [('📦 Flash NVRAM .zip', 'nvram_zip')]),
+            ('Reboot & verify', 'Check both IMEIs and network; restore the original backup if registration fails.',
+             [('✔ Verify IMEI', 'verify')]),
+        ],
+    },
+    {
+        'id': 'cpid',
+        'title': 'CPID Critical Data (Locked New Xiaomi)',
+        'icon': '🧾',
+        'applies': 'Xiaomi/Redmi/POCO · locked BL · server CPID',
+        'risk': 'medium (external service)',
+        'summary': 'Modern HyperOS devices (garnet/obsidian/ruby class) often use server-signed CPID '
+                   'Critical Data. The app reads/writes the partition images; the signed CPID file is '
+                   'produced by an authorized CPID service from your backup + CPUID.',
+        'prereq': 'Critical Data backup · CPID service account/credits · exact Product/CPUID/IMEI/MAC data',
+        'steps': [
+            ('Read Critical Data', 'Make the critical/NVRAM backup that the CPID service requires.',
+             [('🧬 Critical Backup', 'critical_backup')]),
+            ('Gather identity fields', 'Collect CPUID (MTK: Mi-Assistant mode long CPUID), Product (fastboot getvar product), IMEI1/2, Wi-Fi/BT MAC from the Device Info tab.',
+             [('📲 Refresh Device Info', 'detect')]),
+            ('Submit to CPID service', 'Upload the backup to the CPID provider, choose MTK/QC platform, place the order and wait for the processed file.',
+             []),
+            ('Write the processed file back', 'If the result is an .img/.zip: use Critical Restore or Flash NVRAM zip. If it is a proprietary .bin, write it with the same tool/service that produced it (its private write command is not a raw dd image).',
+             [('♻ Restore Critical', 'critical_restore'), ('📦 Flash .zip', 'nvram_zip')]),
+            ('Finalize', 'If IMEIs did not change: factory reset, or flash ENG modem first on certain models, then retry.',
+             [('✔ Verify IMEI', 'verify')]),
+        ],
+    },
+    {
+        'id': 'legacy_root',
+        'title': 'Legacy Root ADB Method (Best Effort)',
+        'icon': '🧪',
+        'applies': 'Old/rooted devices · volatile properties',
+        'risk': 'low for system, low persistence',
+        'summary': 'The classic setprop/property commands. They generally do NOT persist and do not '
+                   'rewrite NV/EFS IMEI on modern phones; kept for old rooted devices and diagnostics.',
+        'prereq': 'Rooted old device · authorized ADB',
+        'steps': [
+            ('Check root access', 'Confirm su uid=0 and ADB authorization.',
+             [('🔎 Check Access', 'check_access')]),
+            ('Enter a valid IMEI', 'Use the IMEI Fix tab generator (Luhn) or type a 15-digit value.',
+             []),
+            ('Run brand IMEI method', 'Use the Samsung/Xiaomi/MediaTek buttons on the IMEI Fix tab; logs show exactly which properties were attempted.',
+             []),
+            ('Verify', 'Reboot and check *#06#; if it reverts, the property method was rejected — use an NV/QCN route.',
+             [('✔ Verify IMEI', 'verify')]),
+        ],
+    },
+]
+
+
 class IMEIFRPToolApp:
     """Modern card-based GUI with mode guidance and safety gates."""
 
-    APP_VERSION = "v1.2.0"
+    APP_VERSION = "v1.3.0"
 
     GUIDES = {
         'garnet_flow': {
@@ -3527,6 +3779,7 @@ class IMEIFRPToolApp:
         self.tab_imei = self.create_imei_tab()
         self.tab_frp = self.create_frp_tab()
         self.tab_repair = self.create_repair_tab()
+        self.create_partition_tab()
         self.tab_device = self.create_device_tab()
         self.create_log_tab()
 
@@ -4073,6 +4326,265 @@ class IMEIFRPToolApp:
         return tab
 
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # Partition Manager tab
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _fmt_size(n):
+        try:
+            n = float(n or 0)
+        except Exception:
+            return ""
+        units = ["B", "KB", "MB", "GB"]
+        i = 0
+        while n >= 1024 and i < len(units) - 1:
+            n /= 1024.0
+            i += 1
+        return f"{int(n)} B" if i == 0 else f"{n:.1f} {units[i]}"
+
+    def create_partition_tab(self):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="  🗂  Partition Manager  ")
+        tab.columnconfigure(0, weight=1)
+        tab.rowconfigure(2, weight=1)
+
+        top = tk.Frame(tab, bg=COLORS['card'],
+                       highlightbackground=COLORS['border'], highlightthickness=1)
+        top.grid(row=0, column=0, sticky='ew', padx=12, pady=(12, 6))
+        hb = tk.Frame(top, bg=COLORS['card'])
+        hb.pack(fill=tk.X, padx=14, pady=(10, 4))
+        tk.Label(hb, text="🗂  Partition Manager", bg=COLORS['card'],
+                 fg=COLORS['header_fg'], font=("Segoe UI", 13, "bold")).pack(side=tk.LEFT)
+        self.pm_conn_label = tk.Label(hb, text="Mode: —", bg=COLORS['card'],
+                                      fg=COLORS['muted'], font=("Segoe UI", 9, "bold"))
+        self.pm_conn_label.pack(side=tk.LEFT, padx=14)
+        ttk.Button(hb, text="🔄  Refresh List", style='Primary.TButton',
+                   command=self.pm_refresh).pack(side=tk.RIGHT)
+
+        ab = tk.Frame(top, bg=COLORS['card'])
+        ab.pack(fill=tk.X, padx=14, pady=(2, 10))
+        self.pm_selected_var = tk.StringVar(value="No partition selected")
+        tk.Label(ab, textvariable=self.pm_selected_var, bg=COLORS['card_alt'],
+                 fg=COLORS['info'], font=("Consolas", 10, "bold"),
+                 anchor='w', padx=10, pady=5).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+        ttk.Button(ab, text="💾 Read / Backup", command=self.pm_read).pack(side=tk.LEFT, padx=3)
+        ttk.Button(ab, text="📂 Write Image…", command=self.pm_write).pack(side=tk.LEFT, padx=3)
+        ttk.Button(ab, text="🧨 Erase", style='Danger.TButton',
+                   command=self.pm_erase).pack(side=tk.LEFT, padx=3)
+
+        paned = ttk.PanedWindow(tab, orient=tk.VERTICAL)
+        paned.grid(row=2, column=0, sticky='nsew', padx=12, pady=(6, 12))
+
+        tree_card = tk.Frame(paned, bg=COLORS['card'],
+                             highlightbackground=COLORS['border'], highlightthickness=1)
+        tree_wrap = tk.Frame(tree_card, bg=COLORS['card'])
+        tree_wrap.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
+        tree = ttk.Treeview(tree_wrap, columns=('size', 'detail'),
+                            show='tree headings', height=12)
+        tree.heading('#0', text='Partition')
+        tree.heading('size', text='Size')
+        tree.heading('detail', text='Path / Type')
+        tree.column('#0', width=240, anchor='w')
+        tree.column('size', width=110, anchor='e')
+        tree.column('detail', width=420, anchor='w')
+        vsb = ttk.Scrollbar(tree_wrap, orient='vertical', command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        vsb.pack(side=tk.RIGHT, fill=tk.Y)
+        tree.bind('<<TreeviewSelect>>', self._pm_on_select)
+        paned.add(tree_card, weight=3)
+
+        log_card = tk.Frame(paned, bg=COLORS['card'],
+                            highlightbackground=COLORS['border'], highlightthickness=1)
+        lh = tk.Frame(log_card, bg=COLORS['card'])
+        lh.pack(fill=tk.X, padx=10, pady=(8, 2))
+        tk.Label(lh, text="Partition Log", bg=COLORS['card'], fg=COLORS['header_fg'],
+                 font=("Segoe UI", 10, "bold")).pack(side=tk.LEFT)
+        pm_log = scrolledtext.ScrolledText(
+            log_card, wrap=tk.WORD, height=7, font=("Consolas", 9),
+            bg=COLORS['text_area_bg'], fg=COLORS['text_area_fg'],
+            insertbackground=COLORS['text_area_fg'], relief='flat', borderwidth=0)
+        pm_log.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+        pm_log.configure(state=tk.DISABLED)
+        for level, color in [('INFO', '#334155'), ('CMD', '#1d4ed8'),
+                             ('OUT', '#64748b'), ('SUCCESS', '#15803d'),
+                             ('ERROR', '#dc2626'), ('WARNING', '#b45309')]:
+            pm_log.tag_config(level, foreground=color)
+        self.logs['partition'] = pm_log
+        paned.add(log_card, weight=1)
+
+        self.pm_tree = tree
+        self.pm_rows = []
+        self.pm_mode = None
+        self.pm_selected = None
+
+    def _pm_on_select(self, _event=None):
+        sel = self.pm_tree.selection()
+        if not sel or not self.pm_rows:
+            return
+        try:
+            row = self.pm_rows[int(sel[0])]
+        except Exception:
+            return
+        self.pm_selected = row['name']
+        detail = row.get('path') or row.get('type', '')
+        self.pm_selected_var.set(f"{row['name']}   ·   {self._fmt_size(row.get('size'))}   ·   {detail}")
+
+    def _pm_populate(self, mode, serial, rows):
+        self.pm_mode = mode
+        self.pm_rows = rows
+        self.pm_selected = None
+        self.pm_selected_var.set("No partition selected")
+        self.pm_tree.delete(*self.pm_tree.get_children())
+        for i, r in enumerate(rows):
+            detail = r.get('path') or r.get('type', '')
+            self.pm_tree.insert('', tk.END, iid=str(i), text=r['name'],
+                                values=(self._fmt_size(r.get('size')), detail))
+        if mode == 'adb':
+            self.pm_conn_label.config(text=f"Mode: ADB · {serial} · {len(rows)} partitions",
+                                      fg=COLORS['success'])
+        elif mode == 'fastboot':
+            self.pm_conn_label.config(text=f"Mode: Fastboot · {serial} · {len(rows)} partitions",
+                                      fg=COLORS['info'])
+        else:
+            self.pm_conn_label.config(text="Mode: No device (ADB or Fastboot)",
+                                      fg=COLORS['error'])
+
+    def pm_refresh(self):
+        def task():
+            adb_devs = self.adb.get_devices()
+            fb_devs = self.fastboot.get_devices()
+            if adb_devs:
+                dev = adb_devs[0]
+                self.log("Listing partitions via ADB/by-name ...", 'info', 'partition')
+                rows = self.repair_manager.list_adb_partitions(dev)
+                mode, serial = 'adb', dev
+            elif fb_devs:
+                dev = fb_devs[0]
+                self.log("Listing partitions via fastboot getvar all ...", 'info', 'partition')
+                rows = self.repair_manager.fastboot_partitions()
+                mode, serial = 'fastboot', dev
+            else:
+                mode, serial, rows = None, None, []
+                self.log("No ADB/Fastboot device detected.", 'error', 'partition')
+            self.log(f"{len(rows)} partitions found ({mode})", 'success' if rows else 'warning',
+                     'partition')
+            self.root.after(0, lambda: self._pm_populate(mode, serial, rows))
+            return bool(rows), mode
+        self.run_task("Partition list", task)
+
+    def _pm_require_selection(self):
+        if not self.pm_selected:
+            messagebox.showwarning("Partition Manager", "Select a partition from the list first.")
+            return False
+        return True
+
+    def pm_read(self):
+        if not self._pm_require_selection():
+            return
+        name = self.pm_selected
+        if self.pm_mode != 'adb':
+            messagebox.showinfo("Read Partition",
+                                "Partition read/backup needs ADB in system or TWRP recovery.\n"
+                                "Boot the phone to Android (root not required to list, but dd "
+                                "read needs root/TWRP).")
+            return
+        out_dir = self.repair_manager.backup_dir / "partitions"
+
+        def task():
+            devs = self.adb.get_devices()
+            if not devs:
+                self._ui(messagebox.showerror, "No Device", "ADB device lost.")
+                return False, "no device"
+            self.log(f"Reading {name} ...", 'cmd', 'partition')
+            path = self.repair_manager.read_partition(name, devs[0], out_dir)
+            if path:
+                self.log(f"Saved {name} -> {path}", 'success', 'partition')
+                self._ui(messagebox.showinfo, "Read Complete", f"{name} backed up to:\n{path}")
+                return True, str(path)
+            self.log(f"Read failed for {name} (root/TWRP required).", 'error', 'partition')
+            self._ui(messagebox.showerror, "Read Failed",
+                     f"Could not read {name}. Root or TWRP shell is required for dd.")
+            return False, "read failed"
+        self.run_task(f"Read {name}", task)
+
+    def pm_write(self):
+        if not self._pm_require_selection():
+            return
+        name = self.pm_selected
+        if RepairManager.is_protected(name):
+            messagebox.showerror("Protected Partition",
+                                 f"{name} is a boot-chain/security partition. Writing a wrong "
+                                 "image can hard-brick the device; this action is blocked here.")
+            return
+        path = filedialog.askopenfilename(
+            title=f"Select image to write to {name}",
+            filetypes=[("Partition image", "*.img"), ("All files", "*.*")])
+        if not path:
+            return
+        if not messagebox.askyesno("Write Partition",
+                                   f"Write this image to partition '{name}'?\n\n{path}\n\n"
+                                   "A wrong image can break the device. Continue only if this "
+                                   "image is correct for this exact partition/device."):
+            return
+
+        def task():
+            if self.pm_mode == 'fastboot':
+                self.log(f"fastboot flash {name} {Path(path).name}", 'cmd', 'partition')
+                ok, out = self.fastboot.flash(name, path)
+            else:
+                devs = self.adb.get_devices()
+                if not devs:
+                    self._ui(messagebox.showerror, "No Device", "ADB device lost.")
+                    return False, "no device"
+                self.log(f"dd write {name} <- {Path(path).name}", 'cmd', 'partition')
+                ok = self.repair_manager.write_partition(name, path, devs[0])
+            if ok:
+                self.log(f"Write OK: {name}", 'success', 'partition')
+                self._ui(messagebox.showinfo, "Write Complete", f"{name} written successfully.")
+            else:
+                self.log(f"Write failed: {name}", 'error', 'partition')
+                self._ui(messagebox.showerror, "Write Failed", f"Writing {name} failed. See Partition Log.")
+            return ok, "write"
+        self.run_task(f"Write {name}", task)
+
+    def pm_erase(self):
+        if not self._pm_require_selection():
+            return
+        name = self.pm_selected
+        if RepairManager.is_protected(name):
+            messagebox.showerror("Protected Partition",
+                                 f"{name} is critical boot/security data. Erasing it can "
+                                 "hard-brick the device; this action is blocked.")
+            return
+        if not messagebox.askyesno("Erase Partition",
+                                   f"ERASE partition '{name}'?\n\nAll data in this partition is "
+                                   "destroyed. Continue only with a verified backup."):
+            return
+        if not messagebox.askyesno("Final Confirmation",
+                                   f"Are you absolutely sure you want to erase {name}?"):
+            return
+
+        def task():
+            if self.pm_mode == 'fastboot':
+                self.log(f"fastboot erase {name}", 'cmd', 'partition')
+                ok, out = self.fastboot.erase(name)
+            else:
+                devs = self.adb.get_devices()
+                if not devs:
+                    self._ui(messagebox.showerror, "No Device", "ADB device lost.")
+                    return False, "no device"
+                self.log(f"Erasing {name} ...", 'cmd', 'partition')
+                ok = self.repair_manager.erase_partition(name, devs[0])
+            if ok:
+                self.log(f"Erase OK: {name}", 'success', 'partition')
+                self._ui(messagebox.showinfo, "Erase Complete", f"{name} erased.")
+            else:
+                self.log(f"Erase failed: {name}", 'error', 'partition')
+                self._ui(messagebox.showerror, "Erase Failed", f"Could not erase {name}.")
+            return ok, "erase"
+        self.run_task(f"Erase {name}", task)
+
     def create_device_tab(self):
         tab = ttk.Frame(self.notebook)
         self.notebook.add(tab, text="  📲  Device Info  ")
