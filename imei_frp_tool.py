@@ -3527,7 +3527,7 @@ IMEI_WIZARD_METHODS = [
 class IMEIFRPToolApp:
     """Modern card-based GUI with mode guidance and safety gates."""
 
-    APP_VERSION = "v1.3.2"
+    APP_VERSION = "v1.4.0"
 
     GUIDES = {
         'samsung_exynos': {
@@ -4056,6 +4056,7 @@ class IMEIFRPToolApp:
         self.notebook = ttk.Notebook(root_frame)
         self.notebook.pack(fill=tk.BOTH, expand=True, pady=(10, 0))
 
+        self.create_home_tab()
         self.tab_connect = self.create_connect_tab()
         self.tab_imei = self.create_imei_tab()
         self.tab_frp = self.create_frp_tab()
@@ -4155,6 +4156,194 @@ class IMEIFRPToolApp:
     # ------------------------------------------------------------------
     # Tab: Connect (ADB / WiFi ADB / Recovery / Exploit routes)
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # Home / Flow hub (simplified landing screen)
+    # ------------------------------------------------------------------
+    TAB_ALIASES = {
+        'home': ['home', 'ana sayfa'],
+        'connect': ['connect', 'bağlan'],
+        'imei fix': ['imei fix', 'imei onarımı'],
+        'frp unlock': ['frp unlock', 'frp kaldırma'],
+        'imei repair': ['imei repair', 'imei tamiri'],
+        'partition manager': ['partition manager', 'bölüm yöneticisi'],
+        'imei wizard': ['imei wizard', 'imei sihirbazı'],
+        'device info': ['device info', 'cihaz bilgis'],
+        'general log': ['general log', 'genel günlük'],
+    }
+
+    def _select_tab_by_text(self, fragment):
+        f = (fragment or '').lower().strip()
+        wanted = [f] + self.TAB_ALIASES.get(f, [])
+        # Also allow matching by a contained canonical key.
+        for key, aliases in self.TAB_ALIASES.items():
+            if f == key or f in key or key in f:
+                wanted += aliases + [key]
+        try:
+            for i in range(self.notebook.index('end')):
+                text = self.notebook.tab(i, 'text').lower()
+                if any(w and w in text for w in wanted):
+                    self.notebook.select(i)
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def create_home_tab(self):
+        tab = tk.Frame(self.notebook, bg=COLORS['bg'])
+        self.notebook.add(tab, text="  🏠  Home  ")
+        tab.columnconfigure(0, weight=1)
+
+        wrap = tk.Frame(tab, bg=COLORS['bg'])
+        wrap.grid(row=0, column=0, sticky='nsew', padx=26, pady=22)
+        tab.rowconfigure(0, weight=1)
+
+        # Hero
+        hero = tk.Frame(wrap, bg=COLORS['bg'])
+        hero.pack(fill=tk.X)
+        tk.Label(hero, text="Phone Repair Center", bg=COLORS['bg'],
+                 fg=COLORS['header_fg'], font=("Segoe UI", 24, "bold")).pack(anchor='w')
+        tk.Label(hero,
+                 text="Choose a job. The app detects the phone and guides the full flow with real commands and backups.",
+                 bg=COLORS['bg'], fg=COLORS['muted'], font=("Segoe UI", 11)
+                 ).pack(anchor='w', pady=(2, 12))
+
+        # Device strip
+        strip = tk.Frame(wrap, bg=COLORS['card'], highlightbackground=COLORS['border'],
+                         highlightthickness=1)
+        strip.pack(fill=tk.X, pady=(0, 18))
+        srow = tk.Frame(strip, bg=COLORS['card'])
+        srow.pack(fill=tk.X, padx=18, pady=12)
+        self.home_device_var = tk.StringVar(value="No device checked yet.")
+        tk.Label(srow, textvariable=self.home_device_var, bg=COLORS['card'],
+                 fg=COLORS['header_fg'], font=("Segoe UI", 10, "bold"),
+                 anchor='w').pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Button(srow, text="🔎  Check phone", style='Primary.TButton',
+                   command=self.home_refresh).pack(side=tk.RIGHT)
+
+        # Three flow cards
+        cards = tk.Frame(wrap, bg=COLORS['bg'])
+        cards.pack(fill=tk.X)
+        for i in range(3):
+            cards.columnconfigure(i, weight=1, uniform='homecard')
+
+        def flow_card(col, icon, title, desc, bullets, btn_text, on_click, accent):
+            card = tk.Frame(cards, bg=COLORS['card'], highlightbackground=COLORS['border'],
+                            highlightthickness=1)
+            card.grid(row=0, column=col, sticky='nsew', padx=(0 if col == 0 else 8, 8 if col == 2 else 0))
+            top = tk.Frame(card, bg=COLORS['card'])
+            top.pack(fill=tk.X, padx=18, pady=(18, 0))
+            tk.Label(top, text=icon, bg=accent[0], fg=accent[1], font=("Segoe UI", 20),
+                     width=2, height=1).pack(side=tk.LEFT, padx=(0, 12))
+            tk.Label(top, text=title, bg=COLORS['card'], fg=COLORS['header_fg'],
+                     font=("Segoe UI", 14, "bold"), anchor='w').pack(side=tk.LEFT, fill=tk.X)
+            body = tk.Frame(card, bg=COLORS['card'])
+            body.pack(fill=tk.BOTH, expand=True, padx=18, pady=(10, 6))
+            tk.Label(body, text=desc, bg=COLORS['card'], fg=COLORS['fg'],
+                     font=("Segoe UI", 9), wraplength=300, justify=tk.LEFT,
+                     anchor='w').pack(fill=tk.X)
+            for b in bullets:
+                tk.Label(body, text="• " + b, bg=COLORS['card'], fg=COLORS['muted'],
+                         font=("Segoe UI", 8), wraplength=300, justify=tk.LEFT,
+                         anchor='w').pack(fill=tk.X, pady=(3, 0))
+            foot = tk.Frame(card, bg=COLORS['card'])
+            foot.pack(fill=tk.X, padx=18, pady=(8, 18))
+            ttk.Button(foot, text=btn_text, style='Primary.TButton',
+                       command=on_click).pack(fill=tk.X)
+
+        flow_card(
+            0, "📱", "IMEI Repair",
+            "Qualcomm / MediaTek / Samsung Exynos guided repair with automatic method selection.",
+            ["Diag NV550 or QCN route (Qualcomm)", "NVRAM zip / Patch Cert (MediaTek)",
+             "Samsung EFS backup & restore", "Backup first · verify after write"],
+            "Start IMEI Wizard", self.home_go_imei, (COLORS['accent_soft'], COLORS['info']))
+
+        flow_card(
+            1, "🔓", "FRP Unlock",
+            "Read the real lock state, then use the method matching ADB / Fastboot / Download / EDL mode.",
+            ["One-click security-state diagnosis", "ADB cleanup (authorized)",
+             "Fastboot FRP erase (unlocked BL)", "Odin / EDL guidance for locked Samsung"],
+            "Open FRP Center", self.home_go_frp, (COLORS['warning_soft'], COLORS['warning']))
+
+        flow_card(
+            2, "💾", "Backup & Partitions",
+            "Protect IMEI/EFS/NVRAM before any repair; browse and read/write raw partitions.",
+            ["Critical IMEI data backup (EFS/NV/NVRAM)", "Partition Manager: list · read · write · erase",
+             "MTK NVRAM zip restore", "Brick-protection on boot-chain areas"],
+            "Open Partition Manager", self.home_go_partitions,
+            (COLORS['success_soft'], COLORS['success']))
+
+        # Quick IMEI bar
+        quick = tk.Frame(wrap, bg=COLORS['card'], highlightbackground=COLORS['border'],
+                         highlightthickness=1)
+        quick.pack(fill=tk.X, pady=(18, 0))
+        q = tk.Frame(quick, bg=COLORS['card'])
+        q.pack(fill=tk.X, padx=18, pady=14)
+        tk.Label(q, text="Quick IMEI:", bg=COLORS['card'], fg=COLORS['muted'],
+                 font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        self.home_imei_var = tk.StringVar()
+        tk.Entry(q, textvariable=self.home_imei_var, font=("Consolas", 12),
+                 width=20).pack(side=tk.LEFT, padx=10)
+        ttk.Button(q, text="Use in Wizard", command=self.home_use_imei).pack(side=tk.LEFT, padx=(0, 8))
+        tk.Label(q, text="The wizard detects the chipset and picks NV / QCN / NVRAM / EFS automatically.",
+                 bg=COLORS['card'], fg=COLORS['muted'], font=("Segoe UI", 8)
+                 ).pack(side=tk.LEFT)
+
+        return tab
+
+    def home_refresh(self):
+        def task():
+            devs = self.adb.get_devices()
+            if not devs:
+                self.root.after(0, lambda: self.home_device_var.set(
+                    "No ADB device. Connect phone, enable USB debugging — or use Connect / Fastboot / EDL."))
+                return False, "no device"
+            dev = devs[0]
+            _k, profile, cn, soc = self.repair_manager.detect_profile(dev)
+            model = self.adb.get_prop('ro.product.model', dev) or cn or '?'
+            imei = self.adb.get_imei(dev)
+            text = f"✓ {model}  ·  {cn}  ·  {soc or profile.get('soc','')}  ·  {profile.get('name','')}"
+            if imei and imei != '---':
+                text += f"  ·  IMEI {imei}"
+                self.root.after(0, lambda: self.home_imei_var.set(imei))
+            self.root.after(0, lambda: self.home_device_var.set(text))
+            return True, text
+        self.run_task("Home device check", task)
+
+    def home_use_imei(self):
+        v = self.home_imei_var.get().strip()
+        if v:
+            self.new_imei_var.set(v)
+            self.repair_imei_var.set(v)
+        self._select_tab_by_text("IMEI Wizard")
+
+    def home_go_imei(self):
+        # Sync typed IMEI and preselect the method matching the last detected profile.
+        v = self.home_imei_var.get().strip()
+        if v:
+            self.new_imei_var.set(v)
+            self.repair_imei_var.set(v)
+        try:
+            devs = self.adb.get_devices()
+            if devs:
+                key, _p, _c, _s = self.repair_manager.detect_profile(devs[0])
+                mid = {'samsung_exynos': 'samsung_efs', 'xiaomi_mtk': 'mtk_nvram',
+                       'generic_mtk': 'mtk_nvram', 'tucana': 'qc_qcn',
+                       'samsung_qualcomm': 'qc_qcn'}.get(key, 'qc_nv')
+                self._wizard_select(mid)
+        except Exception:
+            pass
+        self._select_tab_by_text("IMEI Wizard")
+
+    def home_go_frp(self):
+        if self._select_tab_by_text("FRP Unlock"):
+            try:
+                self.check_frp_status()
+            except Exception:
+                pass
+
+    def home_go_partitions(self):
+        self._select_tab_by_text("Partition Manager")
+
     def create_connect_tab(self):
         tab = ttk.Frame(self.notebook)
         self.notebook.add(tab, text="  🔗  Connect  ")
