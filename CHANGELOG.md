@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.4.0] - 2027-01-02
+
+### New simplified Home / Flow hub
+- App now opens on a clean **Home** screen: live device strip (model/codename/SoC/IMEI), a **Quick IMEI** field, and three large flow cards — **IMEI Repair**, **FRP Unlock**, **Backup & Partitions**.
+- Cards navigate to the right tool and preselect the chipset-recommended IMEI Wizard method (Qualcomm NV/QCN, MediaTek NVRAM, Samsung Exynos EFS).
+- Quick IMEI syncs into both the IMEI Fix and Repair/Wizard fields.
+- Tab navigation is now language-independent (EN/TR tab-name aliases).
+
 ## [1.3.2] - 2027-01-02
 
 ### UX / Interaction
